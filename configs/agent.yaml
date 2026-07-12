@@ -1,0 +1,155 @@
+# GDSAgent 主配置
+# 设计参考 auto-label-project/configs/autolabel.yaml：
+#   - credentials: 集中放 key / base_url，env 变量优先
+#   - llms.candidates + active_*: 模型可插拔，代码只依赖 active 键
+#   - 节点级策略放到 policies.*，方便调参不改代码
+# 环境变量支持 ${ENV_NAME} 与 ${ENV_NAME:-default} 两种写法。
+
+agent_id: gds_alarm_agent
+agent_version: 0.2.0
+
+credentials:
+  ollama_local:
+    api_key: ${OLLAMA_API_KEY:-not_required}
+    base_url: ${OLLAMA_BASE_URL:-http://127.0.0.1:11434}
+  qwen_vlm:
+    api_key: ${QWEN397B_API_KEY:-}
+    base_url: ${QWEN397B_API_URL:-https://deepseek.gds-services.com/vllm-qwen35b/v1}
+
+llms:
+  active_primary: ollama_qwen3_8b
+  active_critic: ollama_qwen3_8b
+  active_training_planner: ollama_qwen3_8b_training
+  candidates:
+    ollama_qwen3_8b:
+      provider: ollama
+      model_name: ${LLM_MODEL:-qwen3:8b}
+      credential_ref: ollama_local
+      temperature: 0.2
+      max_tokens: 1500
+      request_timeout_seconds: 60
+      use_response_format: false
+    ollama_qwen3_8b_training:
+      provider: ollama
+      model_name: ${TRAINING_AGENT_LLM_MODEL:-qwen3:4b}
+      credential_ref: ollama_local
+      temperature: 0.1
+      max_tokens: 800
+      request_timeout_seconds: 90
+      keep_alive: 10m
+      reasoning: false
+      num_gpu: 0
+      num_ctx: 4096
+    qwen397b_openai_compatible:
+      provider: openai_compatible
+      model_name: ${QWEN397B_MODEL:-aios-smart-eye-vlm}
+      credential_ref: qwen_vlm
+      temperature: 0.0
+      max_tokens: 2000
+      request_timeout_seconds: 90
+      use_response_format: true
+      response_format_type: json_object
+
+# 本地小型多模态模型，专门做 "看一眼告警图片" 的二次复核
+# 推荐拉取顺序（按显存/性价比）：
+#   ollama pull qwen2.5vl:7b      # ~6GB，本地自动标注默认 VLM
+#   ollama pull moondream         # ~1.7GB，CPU 也能跑，最小
+#   ollama pull llava-phi3        # ~2.9GB，效果略好
+#   ollama pull llava:7b          # ~4.7GB，更稳
+vlms:
+  active_visual_inspector: ${VLM_MODEL_KEY:-ollama_llava_phi3}
+  candidates:
+    ollama_qwen25vl_7b:
+      provider: ollama
+      model_name: qwen2.5vl:7b
+      credential_ref: ollama_local
+      temperature: 0.0
+      max_tokens: 900
+      request_timeout_seconds: 180
+      max_image_side: 1280
+    ollama_moondream:
+      provider: ollama
+      model_name: moondream
+      credential_ref: ollama_local
+      temperature: 0.0
+      max_tokens: 500
+      request_timeout_seconds: 90
+      max_image_side: 1280
+    ollama_llava_phi3:
+      provider: ollama
+      model_name: llava-phi3
+      credential_ref: ollama_local
+      temperature: 0.0
+      max_tokens: 600
+      request_timeout_seconds: 120
+      max_image_side: 1280
+    ollama_llava_7b:
+      provider: ollama
+      model_name: llava:7b
+      credential_ref: ollama_local
+      temperature: 0.0
+      max_tokens: 700
+      request_timeout_seconds: 150
+      max_image_side: 1280
+
+policies:
+  generate:
+    json_retry_attempts: 3
+    json_retry_prompt: |
+      上一次输出不是合法 JSON。请重新分析，只输出指定 JSON 对象，不要解释、不要 markdown、不要 thinking process。
+  visual_inspect:
+    enabled: true
+    json_retry_attempts: 2
+    image_root: data
+    # 失败时不阻塞主流程，沿用 auto-label-project 的 "single-sample retry then skip" 思路
+    skip_on_failure: true
+  critic:
+    enabled: true
+    require_evidence_alignment: true
+    require_rule_alignment: true
+    max_repair_rounds: 1
+  audit:
+    enabled: true
+    directory: data/agent_audit
+  concurrency:
+    batch_workers: 4
+    batch_size: 8
+
+  storage:
+    shared_root: data/agent_shared
+
+  autolabel:
+    # ManifestRow.task_key 缺失时的默认目标
+    default_task_key: ppe_person
+    default_object_type: person
+    crop_dir: data/agent_shared/crops
+    labelstudio_export_root: data/agent_shared/exports/labelstudio
+    qc:
+      # 触发人工审核的条件
+      min_object_count: 1
+      max_unknown_label_ratio: 0.5
+      flag_low_vlm_confidence_below: 0.3
+    classification:
+      enabled: true
+    dry_run: false
+
+  external_autolabel_tool:
+    project_root: D:\Projects\auto-label-project
+    config_path: D:\Projects\auto-label-project\configs\autolabel.yaml
+    batch_script: D:\Projects\auto-label-project\scripts\run_batch.ps1
+    default_raw_images: D:\Projects\datasets\leak_packages
+    default_raw_videos: ""
+    default_dry_run_models: false
+
+  datasets:
+    company_leak_root: D:\Projects\datasets\leak_packages
+    public_water_leak_yolo_root: D:\Projects\datasets\water leakage.v4i.yolo26
+    public_water_leak_data_yaml: D:\Projects\datasets\water leakage.v4i.yolo26\data.yaml
+
+  model_eval:
+    # 错误聚类的简易桶
+    cluster_dimensions: [alarm_type, error_type]
+    metric_promote_thresholds:
+      map50_delta: 0.01
+      image_level_fp_rate_delta: -0.005
+    report_dir: data/agent_shared/model_eval_reports

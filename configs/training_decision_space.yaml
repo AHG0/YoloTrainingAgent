@@ -1,0 +1,61 @@
+version: "1.0.0"
+planner: constrained_generation
+required_discovery_tools:
+  - list_dataset_versions
+  - inspect_training_runtime
+  - list_training_history
+parameters:
+  dataset_id:
+    type: string
+    strategy: candidate_selection
+    source: registry
+  base_weights:
+    type: string
+    strategy: candidate_selection
+    values: [yolov8n.pt, yolov8s.pt, yolov8m.pt, yolo11n.pt, yolo11s.pt, yolo11m.pt]
+  epochs:
+    type: integer
+    strategy: bounded_generation
+    minimum: 1
+    maximum: 500
+    user_cap: max_epochs
+    cost_weight: 1.0
+  imgsz:
+    type: integer
+    strategy: bounded_generation
+    minimum: 320
+    maximum: 1280
+    multiple_of: 32
+    cost_weight: 0.5
+  batch:
+    type: integer
+    strategy: bounded_generation
+    minimum: 1
+    maximum: 256
+    user_cap: max_batch
+    cost_weight: 0.2
+  lr0:
+    type: number
+    strategy: bounded_generation
+    exclusive_minimum: 0
+    maximum: 0.1
+  patience:
+    type: integer
+    strategy: bounded_generation
+    minimum: 1
+    maximum: 100
+    relation: "patience <= epochs"
+  device:
+    type: string
+    strategy: user_controlled
+  seed:
+    type: integer
+    strategy: user_controlled
+safeguards:
+  - approved_weights_allowlist
+  - training_ready_dataset
+  - user_parameter_caps
+  - locked_holdout
+  - campaign_round_budget
+  - campaign_epoch_budget
+  - fail_fast

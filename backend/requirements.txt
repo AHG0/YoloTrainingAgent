@@ -1,0 +1,27 @@
+fastapi
+uvicorn[standard]
+pydantic-settings
+python-dotenv
+httpx
+python-multipart
+pytest
+pyyaml
+pillow
+langgraph
+langchain-core
+langchain-ollama
+langchain-community
+langchain-text-splitters
+faiss-cpu
+
+# Phase 1 Trainer Agent
+# 已通过 scripts/smoke_real_training.py 在 Win11 + Python 3.11 + torch 2.12 cpu 上验证
+# 安装较重（~250MB，含 torch/torchvision/opencv），无需训练时可不装，
+# trainer_runner 会自动回落到 dry-run 模式
+ultralytics
+
+# Phase 2 Async Trainer Agent
+celery
+redis
+sqlalchemy
+filelock

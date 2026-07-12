@@ -1,0 +1,42 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+node_modules/
+dist/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+.env
+.env.local
+*.log
+logs/
+artifacts/
+datasets/
+*.pt
+data/
+
+data/uploads/*
+!data/uploads/.gitkeep
+data/vector_store/*
+!data/vector_store/.gitkeep
+
+# Phase 0/1 数据闭环产物
+data/agent_shared/dataset_exports/
+data/agent_shared/training_jobs/
+data/agent_shared/training_agent_runs/
+data/agent_shared/experiments/
+data/agent_shared/external_datasets/
+data/agent_shared/dataset_versions/
+data/agent_shared/model_versions/
+data/agent_shared/model_eval_reports/
+data/agent_shared/eval_metrics/
+data/agent_shared/error_cases/
+# Ultralytics 自动下载的预训练权重（首次 train 时落到 cwd）
+yolov8*.pt
+yolo11*.pt
+# 旧版 absolute-path 修复前可能残留的目录
+runs/
