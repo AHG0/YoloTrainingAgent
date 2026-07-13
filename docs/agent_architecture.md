@@ -1,265 +1,156 @@
-# GDSAgent 架构 · 数据闭环 (Data Flywheel)
+# Agent 当前系统架构
 
-> 自 v0.3 起，GDSAgent 把"上传图片 → 自动化标注 → 训练 YOLO → 错误分析 → 反哺补数据"
-> 串成一条**可循环的工程管线**。本文是这条管线的设计依据与落地分阶段。
+本文只描述当前代码中仍然运行的系统。历史阶段设计、自动化 Pipeline 页面和 Data Assets 导航已经移除，不再作为实现依据。
 
----
+## 1. 产品边界
 
-## 1. 设计目标
+前端保留四个主页面：
 
-把"模型质量"当成可持续优化的产品指标，而不是一次性交付：
 
-1. **上传即标注**：图片入库后由 Auto Label Agent 立刻产出候选标注，人只复核高不确定样本。
-2. **标注即训练**：累计到阈值或人为触发，一键产出新版 YOLO（异步 job）。
-3. **训练即评估**：训练完成自动跑 hold-out 评估 + 错误聚类。
-4. **错误即反哺**：错误聚类驱动 Active Sampler 选下一批"最值得标"的图，闭环到第 1 步。
+| 页面   | 责任                                           |
+| ---- | -------------------------------------------- |
+| 总览   | 展示服务健康度、训练任务、实验成功率、Holdout 评估与模型资产状态         |
+| 运行中心 | 配置并启动 Training Agent，实时查看决策、工具调用、Epoch 进度与日志 |
+| 训练任务 | 查看底层 Celery 训练任务、权重、日志与断点恢复状态                |
+| 模型资产 | 查看模型版本、评估报告和可发布权重                            |
 
-由此衍生的工程要求（"大厂级"）仍然是这 4 件：
 
-- **可治理**：模型 / 数据集 / 训练超参 / 阈值全部 YAML 化，不写死。
-- **可恢复**：模型抖动是常态——LLM JSON 重试、VLM 兜底、Trainer subprocess 失败留痕。
-- **可观测**：每个 agent 节点落 `NodeAudit`；每次 PipelineRun 留完整谱系。
-- **可放量**：单条 / 批 / 异步 job 三种交互形态共存。
+后端仍提供数据集、自动标注、模型评估、主动采样、告警分析和审计 API，但这些能力不再通过一个自动化 Pipeline Orchestrator 串联。
 
----
+## 2. 运行拓扑
 
-## 2. 闭环全景
-
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                         GDSAgent Data Flywheel                       │
-└──────────────────────────────────────────────────────────────────────┘
-
-   (1) Ingestor              (2) Auto Label Agent             (3) Review Queue
-   ┌──────────┐  manifest    ┌────────────────────────┐ samples ┌────────────┐
-   │ 上传/抽帧 │ ───────────► │ YOLO_v_n pre-annotate  │────────►│ 仅 uncertain│
-   │  /批量    │              │ + VLM 分类 / 复核       │         │ 优先级分桶 │
-   └──────────┘              └────────────────────────┘         └─────┬──────┘
-                                                                      │ approve/amend
-                                                                      ▼
-                                                          (4) DatasetVersion v_n+1
-                                                          ┌──────────────────────┐
-                                                          │ snapshot manifest +  │
-                                                          │ hash + train/val/    │
-                                                          │ holdout split        │
-                                                          └─────────┬────────────┘
-                                                                    │ /api/datasets/{id}/export?format=yolo
-                                                                    ▼
-   (8) Active Sampler        (7) Model Eval Agent          (5) Trainer Agent
-   ┌─────────────────┐ feed  ┌──────────────────────┐ auto  ┌──────────────────┐
-   │ 与错误聚类相似   │◄─────│ cluster_errors +      │◄─────│ Ultralytics async│
-   │ 的样本 → 高优先 │       │ next_data_suggestion  │      │ subprocess + log │
-   │ 入 review queue │       │ + deployment 决策     │      └─────────┬────────┘
-   └────────┬────────┘       └──────────┬───────────┘                │
-            │                           ▲                            ▼
-            │                           │ trigger                (6) ModelVersion v_n+1
-            └───────────────────────────┴─────────────────────── 注册 + weights 落盘
+```text
+React / Vite :5173
+        |
+        | HTTP + SSE
+        v
+FastAPI :8000
+        |
+        +--> Ollama :11434            LLM Tool Calling
+        |
+        +--> JSON stores              运行、实验、任务与模型元数据
+        |
+        +--> Redis :6379              Celery Broker / Result Backend
+                    |
+                    v
+              Celery trainer worker
+                    |
+                    +--> Ultralytics YOLO + CUDA
+                    +--> Locked Holdout evaluator
+                    +--> Checkpoint / weights / metrics / logs
 ```
 
-每一步都有独立 API + 独立 store，可以单独触发，也可由 **Pipeline Orchestrator** 串起来。
+真实 YOLO 训练只能由持久化 Celery worker 执行。FastAPI 可以重启，worker 仍然持有训练任务；前端只负责提交、订阅和展示状态。
 
----
+## 3. 自主实验主流程
 
-## 3. 模块分层（v0.3）
-
-```
-configs/agent.yaml                        # 模型 / 训练超参 / 阈值 / 路径
-backend/app/
-  core/model_registry.py                  # YAML 加载 + env 插值 + active key
-  models/
-    alarm.py                              # 告警分析契约
-    autolabel.py                          # AutoLabelSample / ManifestRow / BatchRun / ReviewRecord
-    model_eval.py                         # ModelVersion / EvalMetric / ErrorCase / ModelEvalReport
-    dataset.py            (NEW Phase 0)   # DatasetVersion / DatasetSplit
-    training.py           (NEW Phase 1)   # TrainingJob / TrainingHyperParams
-  stores/
-    autolabel_store.py / batch_run_store.py / review_store.py
-    model_version_store.py / eval_metric_store.py / error_case_store.py
-    dataset_version_store.py  (NEW Phase 0)
-    training_job_store.py     (NEW Phase 1)
-  services/
-    adapters/llm_adapter.py / vlm_adapter.py
-    contract.py / audit_store.py / rag_service.py
-    agent_graph.py / agent_service.py     # 告警 agent
-    agents/
-      autolabel_agent.py                  # 自动化标注 agent (model-assisted, Phase 2)
-      model_eval_agent.py                 # 模型评估 agent
-    exporters/yolo_exporter.py (NEW P0)   # AutoLabelSample[] → YOLO 目录
-    trainer/                  (NEW P1)
-      trainer_runner.py                   # subprocess 包 ultralytics
-      trainer_service.py                  # submit / poll / promote
-    pipeline/                 (Phase 2)
-      orchestrator.py                     # 跨 agent 状态机
-    sampler/                  (Phase 3)
-      active_sampler.py                   # 与错误聚类相似的样本入队
-  api/routes/
-    alarms.py / agent.py
-    autolabel.py / model_eval.py
-    datasets.py     (NEW Phase 0)
-    trainer.py      (NEW Phase 1)
-    pipeline.py     (Phase 2)
+```text
+创建 Agent Run
+  -> 查询可训练 DatasetVersion
+  -> 查询 CUDA / Ultralytics / 队列容量
+  -> 查询可比较的历史实验
+  -> LLM 生成完整训练配置
+  -> 后端按版本化决策空间校验
+  -> 预占实验预算并提交 Celery 任务
+  -> GPU 训练并逐 Epoch 持久化指标
+  -> 在同一冻结 Holdout 上独立评估
+  -> 与同数据血缘、同 Holdout、同指标口径的基线比较
+  -> keep / reject / stop
+  -> 满足条件时自动启动下一轮
 ```
 
----
+训练集验证指标只用于诊断，不能决定实验是否优于基线。实验保留或拒绝必须使用 `metric_source=locked_holdout` 的独立评估结果。
 
-## 4. 关键决策
+## 4. 后端分层
 
-### 4.1 数据集版本化（Phase 0 必须先做）
 
-`ModelVersion.parent_version_id` 已存在，但**没有 `DatasetVersion`** —— 训练好坏无法归因到代码 / 数据 / 超参的哪个变量。
+| 层              | 主要位置                                                     | 责任                                    |
+| -------------- | -------------------------------------------------------- | ------------------------------------- |
+| API            | `backend/app/api/routes/`                                | 请求校验、SSE、查询与恢复入口                      |
+| Training Agent | `backend/app/services/agents/training_agent.py`          | Tool Calling、计划、结果审查、多轮 Campaign 推进   |
+| 决策策略           | `backend/app/services/agents/training_decision_space.py` | 读取决策空间、生成有效边界并校验完整参数                  |
+| 实验服务           | `backend/app/services/experiments/`                      | 预算、基线、指标差异、keep/reject/stop           |
+| Trainer        | `backend/app/services/trainer/`                          | 数据导出解析、CUDA 训练、Epoch 进度、checkpoint 恢复 |
+| Evaluator      | `backend/app/services/model_eval/`                       | 锁定 Holdout 导出、YOLO 验证、分类别证据           |
+| Celery task    | `backend/app/tasks/`                                     | 持久训练任务和训练后 Campaign 推进任务              |
+| Stores         | `backend/app/stores/`                                    | 一条记录一份 JSON，使用临时文件替换保证单次写入原子性         |
 
-新增：
 
-```python
-class DatasetSplit(BaseModel):
-    train_sample_ids: list[str]
-    val_sample_ids: list[str]
-    holdout_sample_ids: list[str]   # 永远人工，不参与训练
+当前 Celery `trainer` 队列注册两个核心任务：
 
-class DatasetVersion(BaseModel):
-    dataset_id: str                 # e.g. ds_person_detect_20260514_001
-    task: str                       # e.g. person_detect
-    parent_dataset_id: str | None
-    sample_count: int
-    manifest_hash: str              # sorted sample_ids 的 sha1
-    classes: list[str]
-    split: DatasetSplit
-    is_holdout_locked: bool         # holdout 一旦冻结不再变
-    notes: str
-    created_at: str
+- `gdsagent.train_yolo_task`
+- `gdsagent.advance_training_campaign_task`
+
+## 5. 状态机
+
+### Training Agent Run
+
+```text
+planned -> submitted -> completed
+                    \-> failed
 ```
 
-落 `data/agent_shared/dataset_versions/<dataset_id>.json`，每次训练前 snapshot。
+### Training Job
 
-### 4.2 YOLO 导出器
-
-`AutoLabelSample`（xyxy 像素坐标）→ Ultralytics YOLO 格式：
-
-```
-exports/<dataset_id>/
-  data.yaml
-  images/train/<sample_id>.jpg
-  images/val/<sample_id>.jpg
-  labels/train/<sample_id>.txt   # cls cx cy w h（归一化）
-  labels/val/<sample_id>.txt
+```text
+pending -> running -> succeeded
+                  \-> failed -> resume from last.pt
+                  \-> cancelled
 ```
 
-只导出 `quality_check.qc_status == passed` 或人审 approved 的样本，避免坏数据进训练集。
+### Experiment
 
-### 4.3 Trainer Agent
-
-**关键决策：训练必须异步**。LangGraph 同步节点不能跑十分钟级任务。
-
-```
-POST /api/trainer/jobs        # 提交 job
-GET  /api/trainer/jobs/{id}   # 查状态 + 日志 tail
-POST /api/trainer/jobs/{id}/promote   # 成功后注册 ModelVersion + 自动触发 model-eval
+```text
+planned -> running -> evaluating -> succeeded (keep)
+                                  \-> rejected
+                                  \-> failed
 ```
 
-`TrainingJob` 状态机：`pending → running → succeeded | failed`。
+页面节点必须遵守真实依赖顺序：只有前一节点完成，后一节点才进入运行态。`TrainingJob=succeeded` 只表示训练结束；锁定 Holdout 评估完成后，Agent Run 才能进入最终完成状态。
 
-实现：用 `subprocess.Popen` 起 Ultralytics CLI 或一个独立 Python 进程，stdout/stderr 实时 tee 到 `data/agent_shared/training_jobs/logs/<job_id>.log`。**FastAPI 主进程不参与计算**。
+## 6. 受约束自主决策
 
-兼容：未安装 `ultralytics` 时进入 **dry-run** 模式（生成假 weights + 假 metrics），整条闭环可在无 GPU / 无 Ultralytics 环境下跑通流程验证。
+LLM 不是任意生成 shell 命令，而是在服务端声明的空间内产生完整配置：
 
-### 4.4 冷启动检测器选型
+- 数据集从已注册、任务匹配且可训练的 DatasetVersion 中选择；
+- 基础权重从已批准的 YOLOv8/YOLO11 n/s/m 中选择；
+- Epoch、Batch、图像尺寸、学习率和 Patience 受类型、范围及关联规则约束；
+- Device 和 Seed 由用户约束继承；
+- 最大轮数、总 Epoch 和最小有效提升限制实验成本；
+- 任一规划、提交、训练或评估错误都会停止当前 Campaign。
 
-- moondream / llava-phi3 等通用 VLM **bbox 不准**——只用于"分类 + 场景描述 + 是否合理"。
-- bbox 来源优先级：**最新 YOLO（v_n） > 上一版 YOLO > 人工种子**。第一轮没有任何模型时，先人工标 50-200 张种子集，跑出 v1 后形成自循环。
-- 若需开放词汇冷启动检测器，建议接 Grounding DINO / OWLv2（HuggingFace transformers 本地服务），不在 Phase 0 范围内。
+规范来源是 `configs/training_decision_space.yaml`，详细边界见 `[TRAINING_AGENT_DECISION_SPACE.md](TRAINING_AGENT_DECISION_SPACE.md)`。
 
-### 4.5 Active Learning 采样
+## 7. 可恢复与幂等
 
-不是"标全部图"，而是按以下三个维度优先排队：
+- Celery worker 独立于 API 进程，API 热重载不会接管或误判 worker 中的任务；
+- Windows 训练默认 `workers=0`，避免 DataLoader 子进程重复加载 CUDA；
+- `last.pt` 存在时，失败任务可以恢复并从 checkpoint Epoch 继续；
+- Campaign 推进使用文件锁，并复用已经创建的下一轮，防止 Celery 重复投递造成重复训练；
+- 结果审查模型连续不调用工具时，协议重试后使用确定性指标分析，真实训练状态不会被覆盖为失败；
+- 运行中心每次新提交都会清空旧实时状态，并冻结本次配置直至运行结束。
 
-1. **不确定性高**：模型预测 confidence ∈ [0.3, 0.6]
-2. **错误聚类相似**：与 `error_clusters` 的代表样本图像相似（CLIP / DINOv2 cosine）
-3. **多样性补充**：聚类外的离群点
+## 8. 数据与产物
 
-优先级写入 `ReviewRecord.priority` + `reason="active_learning_cluster_xxx"`。
 
-### 4.6 防 Confirmation Bias
+| 内容               | 路径                                                                        |
+| ---------------- | ------------------------------------------------------------------------- |
+| Agent 运行记录       | `data/agent_shared/training_agent_runs/`                                  |
+| 实验记录             | `data/agent_shared/experiments/`                                          |
+| 训练任务             | `data/agent_shared/training_jobs/*.json`                                  |
+| 训练日志             | `data/agent_shared/training_jobs/logs/`                                   |
+| Ultralytics 运行目录 | `data/agent_shared/training_jobs/runs/<job_id>/`                          |
+| 最终权重             | `data/agent_shared/training_jobs/weights/`                                |
+| 训练产物             | `data/agent_shared/training_jobs/artifacts/`                              |
+| 数据集导出            | `data/agent_shared/dataset_exports/`                                      |
+| Holdout 导出       | `data/agent_shared/holdout_exports/`                                      |
+| 模型版本与评估          | `data/agent_shared/model_versions/`、`eval_metrics/`、`model_eval_reports/` |
 
-- **Hold-out 永远人工标**：`DatasetSplit.holdout_sample_ids` 的 sample 一旦进入，`is_holdout_locked=true`，后续训练只能扩 train/val，不能动 holdout。
-- 每个 `LabelObject.geometry_source ∈ {detector, vlm_detector, manual}`，训练时可按比例采样，避免噪声累积。
-- 所有 metric 的 base / candidate 对比都基于同一个 holdout 数据集 ID。
 
-### 4.7 触发策略
+当前 JSON 文件存储适合单机开发、审计和作品展示，不等同于多副本生产数据库。若部署多个 API/worker 实例，应迁移到事务数据库和对象存储。
 
-- **手动**：前端"训练新版本"按钮（推荐起步）
-- **条件触发**：累计新增已审通过样本 ≥ N 张 → 通知"建议训练"
-- **不上定时全自动**：模型 silently degrade 没人发现是大事故
+## 9. 当前文档入口
 
----
+- `[../README.md](../README.md)`：完整安装、启动、验证、停止和故障排查；
+- `[autonomous_training_agent.md](autonomous_training_agent.md)`：Training Agent 执行、评估和自动多轮规则；
 
-## 5. 分阶段路径
-
-| Phase | 范围 | 验收 |
-|---|---|---|
-| **Phase 0** | DatasetVersion model + store + YOLO 导出器 + `/api/datasets` | 一键把当前 AutoLabelSample 冻成版本，并导出成 Ultralytics 可直接训练的目录 |
-| **Phase 1** | TrainingJob + trainer_runner（dry-run 兼容）+ `/api/trainer` + 前端 Trainer Tab | 提交 job → 监控状态 → 成功后自动出 ModelVersion 卡片，**不安装 ultralytics 时走 dry-run 也能跑通** |
-| **Phase 2** | Auto Label Agent 增 `model_assisted` 模式 + Pipeline Orchestrator + `/api/pipeline/runs` SSE | "上传 50 张图 → v2 模型 + eval 报告"全程一键 |
-| **Phase 3** | Active Sampler 节点 + review queue 按 reason 过滤 | 闭环跑完后 review queue 出现"系统自选高优先样本" |
-
-当前 PR 落 Phase 0 + Phase 1 的可运行骨架。
-
----
-
-## 6. 风险与缓解
-
-| 风险 | 缓解 |
-|---|---|
-| Label drift（自动标注 noise → 模型 silently degrade） | hold-out 永远人工；按 `geometry_source` 采样；每轮 metric vs base 必须显示 |
-| VLM 出框不准 | VLM 仅做分类 / 复核；bbox 来源优先用 YOLO |
-| 冷启动数据不足 | Phase 0 先人工标 50-200 张种子，再上 trainer |
-| 训练阻塞 web 进程 | subprocess + 独立日志文件，FastAPI 主进程只查状态 |
-| 无 GPU / 无 Ultralytics 环境 | trainer_runner 内置 dry-run 模式，假 weights + 假 metrics 验证流程 |
-| 数据规模膨胀 | `DatasetVersion.is_active`（后续）+ holdout 锁定 + 归档老批次 |
-| 可复现性 | dataset_id + manifest_hash + training_config + parent_version_id 形成完整谱系 |
-| 成本失控 | PipelineRun 记录 elapsed_ms / GPU 占用，超阈值告警 |
-
----
-
-## 7. API 一览（v0.3 结束态）
-
-```
-告警 agent:        /api/agent/analyze[/stream|/batch]
-自动化标注:        /api/autolabel/run | /batches | /samples | /reviews
-模型评估:          /api/model-eval/versions | /metrics | /errors | /reports
-数据集 (Phase 0):  /api/datasets/snapshot | /datasets | /datasets/{id}/export
-训练   (Phase 1):  /api/trainer/jobs | /trainer/jobs/{id} | /trainer/jobs/{id}/promote
-管线   (Phase 2):  /api/pipeline/runs | /pipeline/runs/{id}/stream
-```
-
-每个 API 的 owning agent / store 见 `backend/app/api/routes/*.py`。
-
----
-
-## 8. 共享底座（保留 v0.2 内容）
-
-```
-                共享底座
-                  ├─ configs/agent.yaml + model_registry
-                  ├─ adapters (LLM / VLM, JSON 重试)
-                  ├─ contract (normalize + validate)
-                  ├─ stores/ (autolabel / batch / review / version /
-                  │           metric / error_case /
-                  │           dataset_version / training_job)
-                  ├─ rag_service
-                  ├─ exporters/yolo_exporter
-                  └─ trainer/trainer_runner
-```
-
-复用关系：
-
-| 共享底座 | 告警 | 标注 | 模型评估 | Trainer | Orchestrator |
-|---|---|---|---|---|---|
-| model_registry | yes | yes | yes | yes (训练超参) | yes |
-| LLMAdapter (JSON 重试) | yes | - | yes | - | - |
-| VLMAdapter | yes | yes (run_detection) | - | - | - |
-| autolabel_sample_store | - | yes | yes (训练样本来源) | yes (导出) | yes |
-| review_store | - | yes | yes (人审反哺) | - | yes (active sampler 写入) |
-| dataset_version_store (P0) | - | - | yes | yes | yes |
-| training_job_store (P1) | - | - | yes (auto eval 触发) | yes | yes |
-| model_version_store | - | - | yes | yes (promote 写入) | yes |
-| error_case_store | - | - | yes | - | yes (active sampler 读取) |

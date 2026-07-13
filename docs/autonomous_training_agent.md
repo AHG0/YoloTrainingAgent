@@ -1,104 +1,120 @@
-# Autonomous YOLO Training Agent
+# 自主 YOLO 训练 Agent
 
-The training Agent uses Ollama native tool calling rather than treating a JSON
-planning response as a tool invocation.
+Training Agent 使用 Ollama 原生 Tool Calling。LLM 负责在候选数据与受控参数空间内提出训练策略，后端负责合法性、成本、状态和证据约束。
 
-## Planning and execution
+## 1. 计划与执行
 
-1. `list_dataset_versions` returns only training-ready versions for the task.
-2. `inspect_training_runtime` returns Ultralytics and CUDA capacity.
-3. The LLM selects the dataset, YOLO generation/size, and hyperparameters.
-4. In plan mode it calls `finalize_training_plan`; in execute mode it calls
-   `submit_yolo_training`.
-5. Server-side validation enforces the dataset task, YOLO allowlist, epoch and
-   batch budgets, image-size alignment, seed, and separate promotion review.
-6. Celery executes the persisted job and writes logs, weights, and metrics.
-7. A successful training job is evaluated independently on the immutable
-   holdout. Training-validation metrics are retained as diagnostics but never
-   drive the experiment keep/reject decision.
-8. The campaign controller either stops on a configured condition or launches
-   the next round with the remaining epoch budget and the best comparable
-   holdout experiment as its baseline.
+Agent 在完成计划前必须调用三个发现工具：
 
-## Phase 1 experiment intelligence
+1. `list_dataset_versions`：只返回任务匹配且可训练的数据版本；
+2. `inspect_training_runtime`：返回 Ultralytics、CUDA 和训练队列容量；
+3. `list_training_history`：返回同任务、同数据血缘的可比较历史实验。
 
-Execute mode now requires a locked holdout DatasetVersion. Before submission,
-the Agent must call `list_training_history` in addition to dataset and runtime
-inspection. Each execution creates a structured `ExperimentRecord` containing:
+之后根据运行模式调用：
 
-- experiment/run/job IDs and dataset lineage;
-- locked holdout identity;
-- explicit hypothesis and changed parameter fields;
-- training configuration, metrics, metric deltas, and keep/reject decision;
-- round/epoch budget, minimum useful improvement, and stop reason.
+- `mode=plan`：调用 `finalize_training_plan`，只保存计划；
+- `mode=execute`：调用 `submit_yolo_training`，预占预算并提交持久训练任务。
 
-The first successful locked-holdout evaluation establishes a baseline.
-Follow-up rounds may change a coherent full configuration, but every field must
-remain inside the versioned decision space and the remaining campaign budget.
-Submission is rejected before any training side effect when the holdout is not
-locked or the round/total-epoch budget is exhausted. A candidate is kept only
-when the primary holdout metric improves by at least `min_improvement`;
-otherwise it is rejected with a structured stop reason.
+LLM 可以一次返回数据集、权重、Epoch、Batch、图像尺寸、学习率、Patience、Device 和 Seed 的完整配置，不要求每轮只改一个参数组。完整配置仍必须通过后端决策空间校验。
 
-## Holdout evaluation and campaign states
+## 2. 执行前约束
 
-```text
-training -> evaluating_locked_holdout -> keep/reject
-                                      -> stop
-                                      -> next round -> training
-```
+执行模式必须满足：
 
-- External holdout-only datasets merge all declared train/val/test image
-  directories into one evaluation split without modifying the source YAML.
-- Internal frozen holdout IDs are exported only to
-  `data/agent_shared/holdout_exports`; they are not added to training exports.
-- Ultralytics validation runs with `workers=0` so it is safe inside a Windows
-  Celery worker.
-- `ExperimentRecord.evidence.metric_source` must equal `locked_holdout` for an
-  experiment to be eligible as a baseline.
-- Each completed round stores separate `training_metrics` and
-  `holdout_metrics`, the evaluated image count, per-class evidence, and either
-  `next_run_id` or `campaign_stop_reason`.
-- Campaign advancement is idempotent. A duplicate Celery delivery reuses an
-  existing later round instead of submitting another training job.
-- Automatic iteration stops at the round budget, at the total epoch budget,
-  after two consecutive rounds below the minimum improvement, or on any
-  training/evaluation/submission error.
+- 训练 DatasetVersion 存在、任务匹配、非空且不是 Holdout；
+- 使用独立的 `purpose=holdout`、`is_holdout_locked=true` 数据版本；
+- 权重在批准列表内；
+- 参数满足类型、上下界、倍数和字段关联规则；
+- 本轮 Epoch 不超过用户上限和 Campaign 剩余总 Epoch；
+- Redis 与消费 `trainer` 队列的 Celery worker 可用；
+- 需要真实训练时 CUDA 可用。
 
-History APIs:
+任何约束失败都会在训练产生副作用前拒绝请求。
+
+## 3. 实验记录
+
+每次执行创建一个 `ExperimentRecord`，包含：
+
+- run、experiment、campaign 和 job ID；
+- 数据集、数据血缘和锁定 Holdout ID；
+- 实验假设、完整训练参数与相对基线的变化字段；
+- 最大轮数、总 Epoch、主指标和最小有效提升；
+- 训练指标、Holdout 指标、指标差异和 keep/reject/stop 决策；
+- Tool Calling 参数、完整返回结果、错误与停止原因。
+
+只有 `evidence.metric_source=locked_holdout` 的成功实验可以成为后续基线。旧训练验证集指标不能混入基线比较。
+
+## 4. 锁定 Holdout 评估
 
 ```text
-GET /api/training-agent/experiments
-GET /api/training-agent/experiments/{experiment_id}
-GET /api/training-agent/experiments/best?task=...&dataset_lineage_root=...&metric=map50_95
+training succeeded
+  -> evaluating locked holdout
+  -> compare with compatible baseline
+  -> keep / reject / stop
 ```
 
-The current allowlist is YOLOv8 n/s/m and YOLO11 n/s/m. Extend
-`_APPROVED_YOLO_WEIGHTS` only after the corresponding weights and runtime have
-been qualified.
+- 内部冻结 Holdout 只导出到 `data/agent_shared/holdout_exports/`，不会进入训练导出；
+- 外部 Holdout YAML 中声明的 train/val/test 图像路径会合并为一个只评估 split，不修改源 YAML；
+- Windows Celery 内的 Ultralytics 验证固定 `workers=0`；
+- 每轮分别保存 `training_metrics` 与 `holdout_metrics`，同时保存图像数、标注数和分类别证据；
+- `TrainingJob=succeeded` 后仍处于评估阶段，Holdout 完成后 Agent Run 才能成功结束。
 
-## Model compatibility
+## 5. 自动多轮 Campaign
 
-The default training model is `qwen3:8b`. On the validated local Ollama setup,
-`qwen3:4b` described calls in ordinary text but did not emit protocol-level
-tool calls. A failed native loop is recorded and falls back to the deterministic
-planner; it never bypasses the server-side policy checks.
+每轮 Holdout 评估后，控制器根据主指标和剩余预算决定：
 
-## Example
+- 达到最小有效提升：保留当前实验，并作为下一轮基线；
+- 未达到最小提升：拒绝当前实验，下一轮继续使用此前最佳基线；
+- 仍有预算：将剩余总 Epoch 转换为下一轮约束并自动创建新的 Agent Run；
+- 达到最大轮数、耗尽总 Epoch、连续两轮无有效提升或任一步报错：停止 Campaign。
+
+Campaign 推进具有幂等保护。重复 Celery 消息会复用已有下一轮 ID，不会重复提交训练。
+
+## 6. LLM 失败策略
+
+- 规划模型不可用、输出非法或没有完成 Tool Calling 时，记录失败原因并保留经过后端校验的确定性计划；
+- 训练结果审查器未调用工具时，先发送协议纠正并重试；连续失败后改用确定性指标分析；
+- 审查失败不会把已经成功的真实训练任务改成失败；
+- 训练、Holdout 评估或下一轮提交失败会立即停止 Campaign。
+
+默认训练规划模型由 `.env` 的 `TRAINING_AGENT_LLM_MODEL` 指定，当前模板为 `qwen3:4b`。无论使用哪个模型，都不能绕过服务端规则。
+
+## 7. 状态与历史接口
+
+```text
+POST /api/training-agent/runs
+POST /api/training-agent/runs/stream
+GET  /api/training-agent/runs
+GET  /api/training-agent/runs/{run_id}
+GET  /api/training-agent/experiments
+GET  /api/training-agent/experiments/{experiment_id}
+GET  /api/training-agent/experiments/best
+```
+
+## 8. 请求示例
+
+计划模式不启动训练：
 
 ```json
-POST /api/training-agent/runs
 {
   "task": "water_leak",
-  "objective": "maximize recall without excessive false alarms",
-  "mode": "execute",
-  "dry_run": true,
+  "objective": "在锁定 Holdout 上提升 mAP50-95，同时控制训练成本",
+  "mode": "plan",
+  "dry_run": false,
   "use_llm_planner": true,
   "constraints": {
-    "max_epochs": 20,
-    "max_batch": 4,
+    "max_epochs": 60,
+    "max_batch": 16,
     "device": "auto",
     "seed": 0
+  },
+  "experiment_budget": {
+    "max_rounds": 3,
+    "max_total_epochs": 150,
+    "min_improvement": 0.005,
+    "primary_metric": "map50_95"
   }
 }
 ```
+
+执行真实训练时，将 `mode` 改为 `execute`，并传入可训练的 `dataset_id` 与冻结的 `holdout_dataset_id`。完整启动要求见 [`../README.md`](../README.md)。

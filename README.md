@@ -433,4 +433,5 @@ docker compose up -d redis
 
 - [`docs/autonomous_training_agent.md`](docs/autonomous_training_agent.md)：受约束决策、实验预算、锁定 Holdout、自动多轮实验与恢复机制；
 - [`docs/agent_architecture.md`](docs/agent_architecture.md)：后端 Agent 与共享基础设施架构；
+- [`docs/TRAINING_AGENT_DECISION_SPACE.md`](docs/TRAINING_AGENT_DECISION_SPACE.md)：参数生成边界、服务端校验和量化评测口径；
 - [`configs/training_decision_space.yaml`](configs/training_decision_space.yaml)：模型白名单、参数边界和训练成本约束。
