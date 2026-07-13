@@ -93,6 +93,7 @@ def test_followup_accepts_complete_llm_parameter_configuration(stores):
         experiment_id="base", run_id="run", job_id="job", task="water_leak", dataset_id="ds",
         dataset_lineage_root="ds", holdout_dataset_id="ds", holdout_locked=True,
         hypothesis="baseline", hyper_params=base_hp, status="succeeded", metrics={"map50_95": 0.2}, decision="keep",
+        evidence={"metric_source": "locked_holdout"},
     ))
 
     candidate = base_hp.model_copy(update={"epochs": 20, "batch": 8, "patience": 8, "device": "0"})
@@ -155,7 +156,7 @@ def test_new_campaign_has_an_independent_budget(stores):
         experiment_id="old_campaign", run_id="run", campaign_id="campaign_old", job_id="job",
         task="water_leak", dataset_id="ds", dataset_lineage_root="ds", holdout_dataset_id="ds",
         holdout_locked=True, hypothesis="old attempt", hyper_params=hp, status="succeeded",
-        metrics={"map50_95": 0.2}, decision="keep",
+        metrics={"map50_95": 0.2}, decision="keep", evidence={"metric_source": "locked_holdout"},
     ))
 
     _, baseline, _, round_index = experiment_service.validate_experiment_policy(

@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from backend.app.main import app
 from backend.app.models.dataset import DatasetSplit, DatasetVersion
-from backend.app.models.training import TrainingJob
+from backend.app.models.experiment import ExperimentBudget, ExperimentRecord
+from backend.app.models.training import TrainingHyperParams, TrainingJob
 from backend.app.models.training_agent import TrainingAgentConstraints, TrainingAgentRequest, TrainingAgentRun
 from backend.app.services.agents import training_agent
 from backend.app.services.agents.training_agent import analyze_training_job, build_training_plan, run_training_agent
@@ -445,3 +446,129 @@ def test_refresh_keeps_success_when_result_reviewer_protocol_fails(monkeypatch):
     assert refreshed.analysis.normalized_metrics["map50"] == 0.75
     assert any(call.tool == "native_result_review_loop" and call.outcome == "failed" for call in refreshed.tool_calls)
     assert any(call.tool == "deterministic_training_analysis" and call.outcome == "succeeded" for call in refreshed.tool_calls)
+
+
+def test_refresh_queues_holdout_evaluation_after_successful_resume(monkeypatch):
+    run = TrainingAgentRun(
+        run_id="resumed_run", status="failed",
+        request=TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
+        job_id="resumed_job", experiment_id="resumed_experiment",
+    )
+    job = TrainingJob(
+        job_id="resumed_job", dataset_id="ds", status="succeeded", dry_run=False,
+        result_metrics={"metrics/mAP50(B)": 0.82}, weights_path="best.pt",
+    )
+    experiment = ExperimentRecord(
+        experiment_id="resumed_experiment", run_id=run.run_id, campaign_id=run.request.campaign_id,
+        job_id=job.job_id, task="water_leak", dataset_id="ds", dataset_lineage_root="ds",
+        holdout_dataset_id="holdout", holdout_locked=True, hypothesis="resume",
+        hyper_params=TrainingHyperParams(), status="failed",
+    )
+    queued = []
+    class Task:
+        id = "eval-task"
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda _run_id: run)
+    monkeypatch.setattr(training_agent.training_job_store, "get", lambda _job_id: job)
+    monkeypatch.setattr(training_agent.experiment_store, "get", lambda _experiment_id: experiment)
+    monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
+    from backend.app.tasks import training_tasks
+    monkeypatch.setattr(training_tasks.advance_training_campaign_task, "delay", lambda job_id: queued.append(job_id) or Task())
+
+    refreshed = training_agent.refresh_training_agent_run(run.run_id)
+
+    assert refreshed.status == "submitted"
+    assert refreshed.analysis is not None and refreshed.analysis.status == "evaluating"
+    assert queued == [job.job_id]
+    assert experiment.status == "evaluating"
+    assert experiment.evidence["holdout_evaluation_status"] == "queued"
+
+
+def test_campaign_uses_holdout_metrics_and_launches_next_round_idempotently(monkeypatch, tmp_path):
+    request = TrainingAgentRequest(
+        task="water_leak", mode="execute", use_llm_planner=False,
+        holdout_dataset_id="holdout",
+        constraints=TrainingAgentConstraints(max_epochs=20),
+        experiment_budget=ExperimentBudget(max_rounds=3, max_total_epochs=30, primary_metric="recall"),
+    )
+    run = TrainingAgentRun(run_id="round1", status="submitted", request=request, job_id="job1", experiment_id="exp1")
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"weights")
+    job = TrainingJob(
+        job_id="job1", dataset_id="train", task="water_leak", model_name="candidate",
+        status="succeeded", weights_path=str(weights),
+        hyper_params=TrainingHyperParams(epochs=10),
+        result_metrics={"metrics/recall(B)": 0.50, "metrics/mAP50(B)": 0.60},
+    )
+    holdout = DatasetVersion(
+        dataset_id="holdout", task="water_leak", purpose="holdout", source_type="external_yolo",
+        sample_count=10, classes=["leak"], is_holdout_locked=True,
+    )
+    experiment = ExperimentRecord(
+        experiment_id="exp1", run_id=run.run_id, campaign_id=request.campaign_id,
+        job_id=job.job_id, task="water_leak", dataset_id="train", dataset_lineage_root="train",
+        holdout_dataset_id=holdout.dataset_id, holdout_locked=True, hypothesis="round one",
+        hyper_params=job.hyper_params, budget=request.experiment_budget, status="running",
+    )
+    launches = []
+    child = TrainingAgentRun(run_id="round2", status="submitted", request=request)
+    result = type("Eval", (), {
+        "map50": 0.80, "map50_95": 0.70, "precision": 0.75, "recall": 0.85,
+        "per_class": {"leak": {"recall": 0.85}}, "raw": {"runner": "fake"},
+    })()
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda _id: run)
+    monkeypatch.setattr(training_agent.training_agent_run_store, "upsert", lambda item: item)
+    monkeypatch.setattr(training_agent.training_job_store, "get", lambda _id: job)
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: holdout)
+    monkeypatch.setattr(training_agent.experiment_store, "get", lambda _id: experiment)
+    monkeypatch.setattr(training_agent.experiment_store, "latest", lambda limit=500: [experiment])
+    monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
+    monkeypatch.setattr(training_agent.experiment_store, "root", lambda: tmp_path)
+
+    first = training_agent.advance_training_campaign(
+        run.run_id, evaluator=lambda **_kwargs: result,
+        launcher=lambda next_request: launches.append(next_request) or child,
+    )
+    second = training_agent.advance_training_campaign(
+        run.run_id, evaluator=lambda **_kwargs: result,
+        launcher=lambda next_request: launches.append(next_request) or child,
+    )
+
+    assert first.status == second.status == "completed"
+    assert experiment.metrics["recall"] == 0.85
+    assert experiment.evidence["metric_source"] == "locked_holdout"
+    assert experiment.evidence["training_metrics"]["recall"] == 0.5
+    assert experiment.evidence["next_run_id"] == child.run_id
+    assert len(launches) == 1
+    assert launches[0].constraints.max_epochs == 20
+
+
+def test_campaign_stops_at_round_budget_without_launching(monkeypatch, tmp_path):
+    request = TrainingAgentRequest(
+        task="water_leak", mode="execute", use_llm_planner=False,
+        experiment_budget=ExperimentBudget(max_rounds=1, max_total_epochs=10, primary_metric="recall"),
+    )
+    run = TrainingAgentRun(run_id="only_round", status="submitted", request=request, job_id="job", experiment_id="exp")
+    job = TrainingJob(job_id="job", dataset_id="train", task="water_leak", status="succeeded", weights_path="best.pt", hyper_params=TrainingHyperParams(epochs=10))
+    holdout = DatasetVersion(dataset_id="holdout", task="water_leak", purpose="holdout", sample_count=1, classes=["leak"], is_holdout_locked=True)
+    experiment = ExperimentRecord(
+        experiment_id="exp", run_id=run.run_id, campaign_id=request.campaign_id, job_id=job.job_id,
+        task="water_leak", dataset_id="train", dataset_lineage_root="train", holdout_dataset_id="holdout",
+        holdout_locked=True, round_index=1, hypothesis="one", hyper_params=job.hyper_params,
+        budget=request.experiment_budget, status="running",
+    )
+    result = type("Eval", (), {"map50": .7, "map50_95": .6, "precision": .7, "recall": .8, "per_class": {}, "raw": {}})()
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda _id: run)
+    monkeypatch.setattr(training_agent.training_agent_run_store, "upsert", lambda item: item)
+    monkeypatch.setattr(training_agent.training_job_store, "get", lambda _id: job)
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: holdout)
+    monkeypatch.setattr(training_agent.experiment_store, "get", lambda _id: experiment)
+    monkeypatch.setattr(training_agent.experiment_store, "latest", lambda limit=500: [experiment])
+    monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
+    monkeypatch.setattr(training_agent.experiment_store, "root", lambda: tmp_path)
+
+    training_agent.advance_training_campaign(
+        run.run_id, evaluator=lambda **_kwargs: result,
+        launcher=lambda _request: pytest.fail("budget-exhausted campaign must not launch another round"),
+    )
+
+    assert "round budget exhausted" in experiment.evidence["campaign_stop_reason"]

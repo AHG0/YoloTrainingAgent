@@ -1,5 +1,3 @@
-from pathlib import Path
-
 from fastapi import APIRouter, Response, status
 
 from backend.app.core.config import PROJECT_ROOT, settings

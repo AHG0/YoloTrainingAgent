@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Any, Literal
+from typing import Literal
 
 class Detection(BaseModel):
     label: str

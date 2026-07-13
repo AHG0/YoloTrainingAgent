@@ -4,12 +4,18 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 import pytest
+import yaml
 
 from backend.app.api.routes import model_eval as route_module
 from backend.app.main import create_app
-from backend.app.models.dataset import DatasetVersion
+from backend.app.models.dataset import DatasetSplit, DatasetVersion
 from backend.app.models.model_eval import ModelVersion, TrainingConfig
-from backend.app.services.model_eval.eval_runner import DetectionBox, YoloEvalResult
+from backend.app.services.model_eval.eval_runner import (
+    DetectionBox,
+    YoloEvalResult,
+    evaluate_weights_on_holdout,
+    resolve_data_yaml,
+)
 from backend.app.services.model_eval.eval_service import run_model_evaluation
 from backend.app.stores.dataset_version_store import DatasetVersionStore
 from backend.app.stores.error_case_store import ErrorCaseStore
@@ -52,6 +58,87 @@ class FakeRunner:
     def evaluate(self, model: ModelVersion, holdout: DatasetVersion) -> YoloEvalResult:
         self.calls.append(model.version_id)
         return self.results[model.version_id]
+
+
+def test_evaluate_unregistered_training_weights_on_holdout(tmp_path: Path) -> None:
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"weights")
+    holdout = _dataset()
+
+    class Runner:
+        model = None
+
+        def evaluate(self, model, dataset):
+            self.model = model
+            assert dataset is holdout
+            return YoloEvalResult(map50=0.8, recall=0.7)
+
+    runner = Runner()
+    result = evaluate_weights_on_holdout(
+        weights_path=weights,
+        model_name="candidate",
+        task="water_leak",
+        training_dataset_id="train_v2",
+        holdout=holdout,
+        runner=runner,
+    )
+
+    assert result.map50 == 0.8
+    assert runner.model.training_config.dataset_version == "train_v2"
+    assert f"weights_path={weights}" in runner.model.training_config.notes
+
+
+def test_internal_locked_holdout_exports_frozen_ids_as_validation(tmp_path: Path, monkeypatch) -> None:
+    import backend.app.services.model_eval.eval_runner as runner_module
+
+    target = tmp_path / "holdout" / "data.yaml"
+    target.parent.mkdir(parents=True)
+    target.write_text("val: images/val\nnames: [leak]\n", encoding="utf-8")
+    captured = []
+    result = type("Export", (), {"val_count": 2, "export_root": str(target.parent)})()
+    monkeypatch.setattr(runner_module.autolabel_sample_store, "list", lambda: [])
+    monkeypatch.setattr(
+        runner_module,
+        "export_dataset_to_yolo",
+        lambda dataset, samples, root: captured.append((dataset, list(samples), root)) or result,
+    )
+    holdout = DatasetVersion(
+        dataset_id="internal_holdout", task="water_leak", purpose="holdout",
+        sample_count=2, classes=["leak"], is_holdout_locked=True,
+        split=DatasetSplit(holdout_sample_ids=["a", "b"]),
+    )
+
+    resolved = resolve_data_yaml(holdout)
+
+    assert resolved == target
+    assert captured[0][0].split.val_sample_ids == ["a", "b"]
+    assert captured[0][0].split.train_sample_ids == []
+
+
+def test_external_holdout_combines_all_declared_splits_for_evaluation(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    train = tmp_path / "source" / "train" / "images"
+    valid = tmp_path / "source" / "valid" / "images"
+    train.mkdir(parents=True)
+    valid.mkdir(parents=True)
+    (train / "a.jpg").write_bytes(b"image")
+    (valid / "b.jpg").write_bytes(b"image")
+    source = tmp_path / "source" / "data.yaml"
+    source.write_text(
+        yaml.safe_dump({"train": str(train), "val": str(valid), "names": ["leak"]}),
+        encoding="utf-8",
+    )
+    holdout = DatasetVersion(
+        dataset_id="external_holdout", task="water_leak", source_type="external_yolo",
+        purpose="holdout", data_yaml_path=str(source), sample_count=2,
+        classes=["leak"], is_holdout_locked=True,
+    )
+
+    generated = resolve_data_yaml(holdout)
+    payload = yaml.safe_load(generated.read_text(encoding="utf-8"))
+
+    assert generated != source
+    assert payload["val"] == [str(train.resolve()), str(valid.resolve())]
 
 
 def _wire_stores(tmp_path: Path, monkeypatch):

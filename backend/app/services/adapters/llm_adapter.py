@@ -93,6 +93,9 @@ class LLMAdapter:
                 reasoning=model_config.get("reasoning"),
                 num_gpu=model_config.get("num_gpu"),
                 num_ctx=model_config.get("num_ctx"),
+                client_kwargs={
+                    "timeout": float(model_config.get("request_timeout_seconds", 60)),
+                },
             )
         raise NotImplementedError(
             f"LLM provider '{provider}' not yet supported in LLMAdapter; "

@@ -286,7 +286,8 @@ function RunWorkspace({ selected, job, logs, liveStages, liveTools, liveOutput, 
                   { value: "yolov8n.pt", label: "YOLOv8 Nano" },
                   { value: "yolov8s.pt", label: "YOLOv8 Small" },
                 ]} /></Form.Item>
-                <Row gutter={8}><Col span={12}><Form.Item name={["constraints", "max_epochs"]} label="Epoch 上限" extra="单次训练与本次实验的总 Epoch 上限"><InputNumber min={1} max={500} style={{ width: "100%" }} /></Form.Item></Col><Col span={12}><Form.Item name={["constraints", "max_batch"]} label="Batch 上限" extra="Agent 不会选择超过此值的 Batch"><InputNumber min={1} max={256} style={{ width: "100%" }} /></Form.Item></Col></Row>
+                <Row gutter={8}><Col span={12}><Form.Item name={["constraints", "max_epochs"]} label="单轮 Epoch 上限" extra="每一轮训练不能超过此值"><InputNumber min={1} max={500} style={{ width: "100%" }} /></Form.Item></Col><Col span={12}><Form.Item name={["constraints", "max_batch"]} label="Batch 上限" extra="Agent 不会选择超过此值的 Batch"><InputNumber min={1} max={256} style={{ width: "100%" }} /></Form.Item></Col></Row>
+                <Row gutter={8}><Col span={12}><Form.Item name={["experiment_budget", "max_rounds"]} label="最大实验轮数" extra="每轮完成 Holdout 评估后自动决定下一轮"><InputNumber min={1} max={20} style={{ width: "100%" }} /></Form.Item></Col><Col span={12}><Form.Item name={["experiment_budget", "max_total_epochs"]} label="累计 Epoch 预算" extra="整个 Campaign 的训练成本上限"><InputNumber min={1} max={2000} style={{ width: "100%" }} /></Form.Item></Col></Row>
                 <Row gutter={8}><Col span={12}><Form.Item name={["constraints", "device"]} label="设备"><Select options={[{ value: "auto" }, { value: "cpu" }, { value: "0", label: "CUDA 0" }]} /></Form.Item></Col><Col span={12}><Form.Item name={["constraints", "seed"]} label="随机种子"><InputNumber min={0} style={{ width: "100%" }} /></Form.Item></Col></Row>
                 <Row gutter={8}><Col span={12}><Form.Item name={["experiment_budget", "primary_metric"]} label="主指标"><Select options={["map50_95", "map50", "precision", "recall", "f1"].map((value) => ({ value }))} /></Form.Item></Col><Col span={12}><Form.Item name={["experiment_budget", "min_improvement"]} label="最小提升"><InputNumber min={0} max={1} step={0.001} style={{ width: "100%" }} /></Form.Item></Col></Row>
               </> },
@@ -310,7 +311,7 @@ function RunWorkspace({ selected, job, logs, liveStages, liveTools, liveOutput, 
               <RunHeader run={selected} job={job} submitting={submitting} />
               {selected?.error && <Alert type="error" showIcon title="运行失败" description={selected.error} />}
               {decision && <DecisionSummary plan={decision} />}
-              <ExecutionNodes stages={liveStages} tools={activeEvents} reasoning={liveReasoning} plan={decision} analysis={selected?.analysis ?? null} job={job} submitting={submitting} />
+              <ExecutionNodes stages={liveStages} tools={activeEvents} reasoning={liveReasoning} plan={decision} analysis={selected?.analysis ?? null} job={job} runStatus={selected?.status ?? null} submitting={submitting} />
               <div><div className="training-agent-section-title"><Bot size={16} />模型事件流</div><pre className="training-model-stream">{liveOutput || (submitting ? "正在连接模型..." : "运行后将在此显示模型事件")}</pre></div>
               <div><div className="training-agent-section-title"><TerminalSquare size={16} />训练日志</div><pre className="training-agent-log">{logs.length ? logs.join("\n") : job ? "训练任务已创建，等待日志..." : "训练提交后将在此实时刷新"}</pre></div>
             </Space>
@@ -436,13 +437,14 @@ function DecisionSummary({ plan }: { plan: NonNullable<TrainingAgentRun["plan"]>
   </div>;
 }
 
-function ExecutionNodes({ stages, tools, reasoning, plan, analysis, job, submitting }: {
+function ExecutionNodes({ stages, tools, reasoning, plan, analysis, job, runStatus, submitting }: {
   stages: Array<{ key: string; label: string }>;
   tools: ToolEvent[];
   reasoning: ReasoningEvent[];
   plan: TrainingAgentRun["plan"] | null;
   analysis: TrainingAgentRun["analysis"] | null;
   job: TrainingJob | null;
+  runStatus: TrainingAgentRun["status"] | null;
   submitting: boolean;
 }) {
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(() => new Set(["training"]));
@@ -460,7 +462,8 @@ function ExecutionNodes({ stages, tools, reasoning, plan, analysis, job, submitt
     { key: "decision", label: "方案决策与门禁", names: ["finalize_training_plan"] },
     { key: "submit", label: "训练提交", names: ["export_yolo_dataset", "submit_yolo_training"] },
     { key: "training", label: "YOLO 训练", names: [] },
-    { key: "review", label: "指标与结果分析", names: ["inspect_training_result", "finalize_training_analysis"] },
+    { key: "holdout", label: "锁定 Holdout 评估", names: ["evaluate_locked_holdout"] },
+    { key: "review", label: "指标与结果分析", names: ["inspect_training_result", "finalize_training_analysis", "launch_next_experiment_round"] },
   ];
   const hasFailure = (items: typeof tools) => items.some((item) => item.outcome === "failed");
   const toolSucceeded = (name: string) => tools.some((item) => item.name === name && item.outcome === "succeeded");
@@ -470,7 +473,8 @@ function ExecutionNodes({ stages, tools, reasoning, plan, analysis, job, submitt
     if (node.key === "decision") return plan != null && (toolSucceeded("finalize_training_plan") || toolSucceeded("submit_yolo_training"));
     if (node.key === "submit") return toolSucceeded("submit_yolo_training");
     if (node.key === "training") return job?.status === "succeeded";
-    if (node.key === "review") return job?.status === "succeeded" && analysis != null && analysis.status === "succeeded";
+    if (node.key === "holdout") return toolSucceeded("evaluate_locked_holdout");
+    if (node.key === "review") return runStatus === "completed" && analysis != null && analysis.status === "succeeded";
     return false;
   });
   const completed = rawCompleted.map((done, index) => done && rawCompleted.slice(0, index).every(Boolean));
@@ -484,7 +488,7 @@ function ExecutionNodes({ stages, tools, reasoning, plan, analysis, job, submitt
         const isTraining = node.key === "training";
         const isDone = completed[index];
         const isFailed = isTraining ? job?.status === "failed" : hasFailure(nodeTools);
-        const hasCurrentActivity = submitting || (isTraining && job != null && ["pending", "running"].includes(job.status));
+        const hasCurrentActivity = submitting || (isTraining && job != null && ["pending", "running"].includes(job.status)) || (node.key === "holdout" && job?.status === "succeeded" && runStatus === "submitted");
         const isRunning = !isDone && !isFailed && index === activeIndex && hasCurrentActivity;
         const isExpanded = expandedNodes.has(node.key);
         return <div key={node.key} className={`training-node is-${isFailed ? "failed" : isDone ? "done" : isRunning ? "running" : "pending"}`}>

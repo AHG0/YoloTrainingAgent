@@ -41,7 +41,10 @@ def changed_hyperparameter_fields(base: TrainingHyperParams, candidate: Training
 def best_baseline(task: str, lineage_root: str, metric: str = "map50_95") -> ExperimentRecord | None:
     eligible = [
         item for item in experiment_store.by_task_and_lineage(task, lineage_root)
-        if item.status == "succeeded" and metric in item.metrics and item.decision != "reject"
+        if item.status == "succeeded"
+        and metric in item.metrics
+        and item.decision != "reject"
+        and item.evidence.get("metric_source") == "locked_holdout"
     ]
     return max(eligible, key=lambda item: item.metrics[metric], default=None)
 
@@ -65,6 +68,7 @@ def history_snapshot(task: str, lineage_root: str, metric: str = "map50_95", lim
                 "changed_fields": item.changed_fields,
                 "hyper_params": item.hyper_params.model_dump(mode="json"),
                 "metrics": item.metrics,
+                "metric_source": item.evidence.get("metric_source", "legacy_or_training_validation"),
                 "stop_reason": item.stop_reason,
             }
             for item in history[-limit:]
@@ -74,7 +78,7 @@ def history_snapshot(task: str, lineage_root: str, metric: str = "map50_95", lim
 
 def _consumes_experiment_budget(item: ExperimentRecord) -> bool:
     """Count actual optimization attempts, not abandoned submissions."""
-    if item.status in {"running", "succeeded"}:
+    if item.status in {"running", "evaluating", "succeeded"}:
         return True
     if item.status == "planned":
         return item.job_id is not None
@@ -89,7 +93,6 @@ def validate_experiment_policy(
     candidate: TrainingHyperParams,
 ) -> tuple[DatasetVersion, ExperimentRecord | None, list[str], int]:
     holdout = resolve_locked_holdout(request, dataset)
-    holdout_id = holdout.dataset_id
     if holdout.task != request.task:
         raise ValueError("holdout dataset task does not match the training task")
     if not holdout.is_holdout_locked:
@@ -102,6 +105,10 @@ def validate_experiment_policy(
         baseline = experiment_store.get(request.baseline_experiment_id)
         if baseline is None:
             raise ValueError(f"baseline experiment not found: {request.baseline_experiment_id}")
+        if baseline.evidence.get("metric_source") != "locked_holdout":
+            raise ValueError("baseline experiment is not based on locked holdout metrics")
+        if baseline.holdout_dataset_id != holdout.dataset_id:
+            raise ValueError("baseline experiment used a different locked holdout dataset")
     else:
         baseline = best_baseline(request.task, lineage, request.experiment_budget.primary_metric)
 
@@ -209,12 +216,35 @@ def create_experiment(
         return experiment_store.upsert(record)
 
 
-def complete_experiment(record: ExperimentRecord, job: TrainingJob, metrics: dict[str, float]) -> ExperimentRecord:
+def complete_experiment(
+    record: ExperimentRecord,
+    job: TrainingJob,
+    metrics: dict[str, float],
+    *,
+    metric_source: str = "training_validation",
+    training_metrics: dict[str, float] | None = None,
+) -> ExperimentRecord:
     record.job_id = job.job_id
     record.status = "succeeded" if job.status == "succeeded" else "failed"
     record.metrics = metrics
+    record.evidence = {
+        **record.evidence,
+        "metric_source": metric_source,
+        "holdout_dataset_id": record.holdout_dataset_id,
+        **({"training_metrics": training_metrics} if training_metrics is not None else {}),
+        **({"holdout_metrics": metrics} if metric_source == "locked_holdout" else {}),
+    }
     baseline = experiment_store.get(record.baseline_experiment_id) if record.baseline_experiment_id else None
-    if baseline:
+    baseline_source = baseline.evidence.get("metric_source", "training_validation") if baseline else None
+    comparable_baseline = bool(
+        baseline
+        and baseline_source == metric_source
+        and (
+            metric_source != "locked_holdout"
+            or baseline.holdout_dataset_id == record.holdout_dataset_id
+        )
+    )
+    if baseline and comparable_baseline:
         keys = set(metrics) & set(baseline.metrics)
         record.metric_deltas = {key: round(metrics[key] - baseline.metrics[key], 8) for key in keys}
         primary = record.budget.primary_metric
@@ -228,5 +258,10 @@ def complete_experiment(record: ExperimentRecord, job: TrainingJob, metrics: dic
         record.decision = "keep" if job.status == "succeeded" else "stop"
         if job.status != "succeeded":
             record.stop_reason = "baseline experiment failed"
+        elif baseline and not comparable_baseline:
+            record.stop_reason = None
+            record.evidence["baseline_comparison_skipped"] = (
+                f"incomparable metric source or holdout: baseline_source={baseline_source}"
+            )
     record.updated_at = _now_iso()
     return experiment_store.upsert(record)

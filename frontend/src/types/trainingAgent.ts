@@ -103,11 +103,23 @@ export type TrainingExperiment = {
   status: string;
   metrics: Record<string, number>;
   metric_deltas: Record<string, number>;
+  budget?: {
+    primary_metric: string;
+    min_improvement: number;
+    max_rounds: number;
+    max_total_epochs: number;
+  };
   improved?: boolean;
   decision?: string;
   stop_reason?: string;
   evidence?: {
     baseline_metrics?: Record<string, number>;
+    metric_source?: string;
+    training_metrics?: Record<string, number>;
+    holdout_metrics?: Record<string, number>;
+    holdout_evaluation_status?: string;
+    next_run_id?: string;
+    campaign_stop_reason?: string;
     [key: string]: unknown;
   };
   created_at: string;

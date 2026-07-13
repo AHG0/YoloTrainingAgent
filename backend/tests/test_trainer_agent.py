@@ -335,7 +335,7 @@ def test_promote_job_creates_model_version(tmp_path: Path, monkeypatch: pytest.M
     assert second.version_id == version.version_id
 
 
-def test_promote_rejects_dry_run_to_production(
+def test_promote_rejects_dry_run_artifacts_at_every_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dv_store = DatasetVersionStore(directory=tmp_path / "datasets")
@@ -356,8 +356,9 @@ def test_promote_rejects_dry_run_to_production(
         )
     )
 
-    with pytest.raises(ValueError, match="dry-run model cannot be promoted to production"):
-        promote_job("job_dry_done", stage="production")
+    for stage in ("dev", "staging", "production"):
+        with pytest.raises(ValueError, match="synthetic test artifacts"):
+            promote_job("job_dry_done", stage=stage)
 
 
 def test_promote_rejects_non_succeeded_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

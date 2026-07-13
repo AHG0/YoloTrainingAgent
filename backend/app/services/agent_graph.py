@@ -17,7 +17,7 @@ from langgraph.graph import END, StateGraph
 
 from backend.app.core.config import settings
 from backend.app.core.model_registry import get_model_registry
-from backend.app.models.alarm import Alarm, Evidence, NodeAudit, StructuredAnalysis, VisualInspection
+from backend.app.models.alarm import Alarm, Evidence, NodeAudit, StructuredAnalysis
 from backend.app.services.adapters import (
     LLMAdapter,
     LLMJsonParseError,

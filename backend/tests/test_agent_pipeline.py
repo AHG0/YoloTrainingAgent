@@ -28,6 +28,19 @@ from backend.app.services.contract import (
 )
 
 
+def test_llm_adapter_applies_configured_request_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeChat:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr("backend.app.services.adapters.llm_adapter.ChatOllama", FakeChat)
+    LLMAdapter({"provider": "ollama", "model_name": "qwen", "request_timeout_seconds": 17})
+
+    assert captured["client_kwargs"]["timeout"] == 17.0
+
+
 def _build_alarm() -> Alarm:
     return Alarm(
         id="alarm_test_001",

@@ -49,7 +49,7 @@ export function DashboardPage({ onNavigate }: Props) {
   }, [load]);
 
   const activeRun = data.agentRuns.find((run) => run.status === "submitted") ?? null;
-  const displayRun = activeRun ?? data.agentRuns.find((run) => run.status === "completed") ?? data.agentRuns[0] ?? null;
+  const displayRun = activeRun ?? data.agentRuns[0] ?? null;
   const activeJob = activeRun?.job_id ? data.jobs.find((job) => job.job_id === activeRun.job_id) ?? null : null;
   const displayJob = displayRun?.job_id ? data.jobs.find((job) => job.job_id === displayRun.job_id) ?? null : null;
   const displayExperiment = displayRun?.experiment_id
@@ -72,7 +72,8 @@ export function DashboardPage({ onNavigate }: Props) {
   const averageDuration = succeededJobs.length
     ? succeededJobs.reduce((sum, job) => sum + Number(job.elapsed_ms || 0), 0) / succeededJobs.length
     : 0;
-  const metrics = normalizedMetrics(displayRun, displayJob);
+  const hasHoldoutMetrics = displayExperiment?.evidence?.metric_source === "locked_holdout";
+  const metrics = hasHoldoutMetrics ? displayExperiment?.metrics ?? {} : normalizedMetrics(displayRun, displayJob);
   const baseline = displayExperiment?.evidence?.baseline_metrics ?? subtractDeltas(metrics, displayExperiment?.metric_deltas);
   const progress = jobProgress(displayJob);
   const showingLive = Boolean(activeRun);
@@ -128,7 +129,7 @@ export function DashboardPage({ onNavigate }: Props) {
           {!displayRun ? <Typography.Text type="secondary">暂无训练 Agent 运行记录</Typography.Text> : <>
             <div className="agent-current-run">
               <div>
-                <Space wrap><Typography.Title level={4}>{String(displayRun.plan?.hyper_params.base_weights ?? displayRun.plan?.model_name ?? displayRun.request.task)}</Typography.Title><StatusTag value={displayRun.status} />{Boolean(displayJob?.progress.resume_from) && <Tag color="blue">断点恢复</Tag>}</Space>
+                <Space wrap><Typography.Title level={4}>{String(displayRun.plan?.hyper_params.base_weights ?? displayRun.plan?.model_name ?? displayRun.request.task)}</Typography.Title><StatusTag value={displayRun.status} />{["queued", "running"].includes(displayExperiment?.evidence?.holdout_evaluation_status ?? "") && <Tag color="purple">Holdout 评估中</Tag>}{Boolean(displayJob?.progress.resume_from) && <Tag color="blue">断点恢复</Tag>}</Space>
                 <div className="agent-run-context">
                   <span>{displayRun.plan?.dataset.dataset_id ?? displayRun.request.dataset_id ?? "等待数据集决策"}</span>
                   <span>{displayRun.request.task}</span>
@@ -142,6 +143,7 @@ export function DashboardPage({ onNavigate }: Props) {
               <span>{progressLabel(displayJob)}</span>
               <span>epochs {String(displayRun.plan?.hyper_params.epochs ?? "-")} · batch {String(displayRun.plan?.hyper_params.batch ?? "-")} · {String(displayRun.plan?.hyper_params.device ?? data.runtime?.recommended_device ?? "-")}</span>
             </div>
+            <Typography.Text type="secondary" className="agent-metric-scope">{hasHoldoutMetrics ? "锁定 Holdout 指标" : "训练验证集指标（不用于最终实验决策）"}</Typography.Text>
             <div className="agent-metric-grid">
               {METRIC_KEYS.map((key) => <Metric key={key} name={metricName(key)} value={metrics[key]} baseline={baseline[key]} />)}
             </div>
@@ -386,7 +388,7 @@ function formatDuration(milliseconds: number): string {
   return minutes >= 60 ? `${(minutes / 60).toFixed(1)} h` : `${minutes} min`;
 }
 function primaryDelta(experiment: TrainingExperiment): { label: string; value: number } {
-  const preferred = ["map50_95", "map50", "recall", "precision"];
+  const preferred = [experiment.budget?.primary_metric, "map50_95", "map50", "recall", "precision"].filter(Boolean) as string[];
   const key = preferred.find((item) => experiment.metric_deltas?.[item] != null) ?? Object.keys(experiment.metric_deltas ?? {})[0];
   return { label: key ? metricName(key) : "暂无变化", value: key ? Number(experiment.metric_deltas[key] ?? 0) : 0 };
 }

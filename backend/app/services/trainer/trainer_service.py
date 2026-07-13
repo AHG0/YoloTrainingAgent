@@ -310,8 +310,8 @@ def promote_job(
     job = reconcile_job(job)
     if job.status != "succeeded":
         raise ValueError(f"only succeeded jobs can be promoted; got status={job.status}")
-    if job.dry_run and stage == "production":
-        raise ValueError("dry-run model cannot be promoted to production")
+    if job.dry_run:
+        raise ValueError("dry-run weights are synthetic test artifacts and cannot be registered as a model version")
     if job.promoted_version_id:
         existing = model_version_store.get(job.promoted_version_id)
         if existing is not None:

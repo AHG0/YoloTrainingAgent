@@ -38,6 +38,36 @@ def _write_image(project_root: Path, sample_id: str) -> Path:
     return target
 
 
+def test_snapshot_api_does_not_access_undefined_payload_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    expected = DatasetVersion(dataset_id="ds_snapshot_api", sample_count=1, classes=["person"])
+    captured: list[SnapshotRequest] = []
+    monkeypatch.setattr(datasets_route, "snapshot_dataset", lambda request: captured.append(request) or expected)
+
+    response = TestClient(app).post("/api/datasets/snapshot", json={"task": "person_detect", "classes": ["person"]})
+
+    assert response.status_code == 200
+    assert response.json()["dataset_id"] == expected.dataset_id
+    assert captured[0].task == "person_detect"
+
+
+def test_external_yolo_api_forwards_holdout_semantics(monkeypatch: pytest.MonkeyPatch) -> None:
+    expected = DatasetVersion(
+        dataset_id="holdout_external", task="water_leak", source_type="external_yolo",
+        purpose="holdout", sample_count=10, classes=["leak"], is_holdout_locked=True,
+    )
+    captured = []
+    monkeypatch.setattr(datasets_route, "register_external_yolo_dataset", lambda request: captured.append(request) or expected)
+
+    response = TestClient(app).post("/api/datasets/external-yolo", json={
+        "dataset_id": "holdout_external", "task": "water_leak", "data_yaml_path": "holdout.yaml",
+        "classes": ["leak"], "purpose": "holdout", "is_holdout_locked": True,
+    })
+
+    assert response.status_code == 200
+    assert captured[0].purpose == "holdout"
+    assert captured[0].is_holdout_locked is True
+
+
 def _make_sample(
     sample_id: str,
     object_type: str = "person",

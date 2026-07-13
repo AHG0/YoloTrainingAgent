@@ -55,7 +55,7 @@ export function TrainerPage() {
     { title: "mAP50", width: 90, render: (_: unknown, j: TrainingJob) => metric(j.result_metrics, "metrics/mAP50(B)") },
     { title: "权重", width: 90, render: (_: unknown, j: TrainingJob) => j.weights_path ? <Tag color="green">已生成</Tag> : <Tag>暂无</Tag> },
     { title: "创建时间", dataIndex: "created_at", width: 150, render: formatTime },
-    { title: "操作", fixed: "right" as const, width: 170, render: (_: unknown, j: TrainingJob) => <Space>{j.status === "failed" && Number(j.progress.epoch ?? 0) > 0 && <Button size="small" icon={<RotateCcw size={13} />} onClick={(e) => { e.stopPropagation(); void resume(j); }}>恢复</Button>}{j.status === "succeeded" && j.weights_path && <Button size="small" icon={<Rocket size={13} />} onClick={(e) => { e.stopPropagation(); void promote(j); }}>注册</Button>}</Space> },
+    { title: "操作", fixed: "right" as const, width: 170, render: (_: unknown, j: TrainingJob) => <Space>{j.status === "failed" && Number(j.progress.epoch ?? 0) > 0 && <Button size="small" icon={<RotateCcw size={13} />} onClick={(e) => { e.stopPropagation(); void resume(j); }}>恢复</Button>}{j.status === "succeeded" && j.weights_path && !j.dry_run && <Button size="small" icon={<Rocket size={13} />} onClick={(e) => { e.stopPropagation(); void promote(j); }}>注册</Button>}</Space> },
   ], []);
 
   return <div className="page model-assets-page">

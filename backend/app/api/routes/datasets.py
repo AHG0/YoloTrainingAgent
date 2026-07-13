@@ -63,8 +63,6 @@ def snapshot(payload: SnapshotPayload) -> DatasetVersion:
                 val_ratio=payload.val_ratio,
                 holdout_ratio=payload.holdout_ratio,
                 notes=payload.notes,
-                purpose=payload.purpose,
-                is_holdout_locked=payload.is_holdout_locked,
                 parent_dataset_id=payload.parent_dataset_id,
                 sample_ids=payload.sample_ids,
                 require_human_for_holdout=payload.require_human_for_holdout,
@@ -85,6 +83,8 @@ def register_external_yolo(payload: ExternalYoloPayload) -> DatasetVersion:
                 source_uri=payload.source_uri,
                 classes=payload.classes,
                 notes=payload.notes,
+                purpose=payload.purpose,
+                is_holdout_locked=payload.is_holdout_locked,
             )
         )
     except ValueError as exc:

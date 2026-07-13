@@ -35,7 +35,7 @@ class ExperimentRecord(BaseModel):
     hypothesis: str
     changed_fields: list[str] = Field(default_factory=list)
     hyper_params: TrainingHyperParams
-    status: Literal["planned", "running", "succeeded", "failed", "rejected"] = "planned"
+    status: Literal["planned", "running", "evaluating", "succeeded", "failed", "rejected"] = "planned"
     metrics: dict[str, float] = Field(default_factory=dict)
     metric_deltas: dict[str, float] = Field(default_factory=dict)
     improved: bool | None = None

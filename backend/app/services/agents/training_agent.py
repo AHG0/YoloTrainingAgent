@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from pydantic import BaseModel, Field
+from filelock import FileLock
+from pydantic import BaseModel
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from backend.app.models.dataset import DatasetVersion
@@ -32,6 +33,7 @@ from backend.app.services.agents.training_decision_space import (
 from backend.app.services.trainer import SubmitTrainingRequest, submit_job
 from backend.app.services.trainer.trainer_runner import runtime_snapshot
 from backend.app.services.trainer.trainer_service import reconcile_job
+from backend.app.services.model_eval.eval_runner import evaluate_weights_on_holdout
 from backend.app.services.experiments import (
     complete_experiment,
     create_experiment,
@@ -190,8 +192,6 @@ def _llm_refine_plan(
                 "problems": problems,
             })
     allowed_ids = {item["dataset_id"] for item in candidates}
-    allowed_weights = set(load_training_decision_space().parameters["base_weights"].values)
-
     def validate(payload: Any) -> None:
         proposal = _LLMTrainingProposal.model_validate(payload)
         validate_decision(proposal.model_dump(mode="json"), constraints=request.constraints, dataset_ids=sorted(allowed_ids))
@@ -776,8 +776,19 @@ def run_training_agent(
                     run.tool_calls.extend(review_calls)
                 else:
                     run.analysis = analyze_training_job(job)
-                complete_experiment(experiment, job, run.analysis.normalized_metrics)
-                run.status = "completed" if job.status == "succeeded" else "failed"
+                if job.status == "succeeded" and not request.dry_run:
+                    experiment.status = "evaluating"
+                    experiment.evidence = {
+                        **experiment.evidence,
+                        "holdout_evaluation_status": "pending",
+                        "training_metrics": run.analysis.normalized_metrics,
+                    }
+                    experiment.updated_at = _now_iso()
+                    experiment_store.upsert(experiment)
+                    run.status = "submitted"
+                else:
+                    complete_experiment(experiment, job, run.analysis.normalized_metrics)
+                    run.status = "completed" if job.status == "succeeded" else "failed"
         run.updated_at = _now_iso()
     except Exception as exc:
         if experiment is not None and experiment.job_id is None and experiment.status == "planned":
@@ -792,6 +803,220 @@ def run_training_agent(
         run.updated_at = _now_iso()
     training_agent_run_store.upsert(run)
     return run
+
+
+def _holdout_metric_dict(result: Any) -> dict[str, float]:
+    metrics = {
+        key: float(value)
+        for key, value in {
+            "map50": result.map50,
+            "map50_95": result.map50_95,
+            "precision": result.precision,
+            "recall": result.recall,
+        }.items()
+        if value is not None
+    }
+    precision = metrics.get("precision")
+    recall = metrics.get("recall")
+    if precision is not None and recall is not None and precision + recall > 0:
+        metrics["f1"] = round(2 * precision * recall / (precision + recall), 8)
+    if "map50_95" in metrics:
+        metrics["fitness"] = metrics["map50_95"]
+    return metrics
+
+
+def _campaign_stop_reason(experiment: Any) -> str | None:
+    history = sorted(
+        [item for item in experiment_store.latest(limit=500) if item.campaign_id == experiment.campaign_id],
+        key=lambda item: item.round_index,
+    )
+    consumed = [
+        item for item in history
+        if item.status in {"running", "evaluating", "succeeded"}
+        or (item.status == "planned" and item.job_id is not None)
+        or (item.status == "failed" and bool(item.metrics))
+    ]
+    if experiment.round_index >= experiment.budget.max_rounds:
+        return f"round budget exhausted: {experiment.round_index}/{experiment.budget.max_rounds}"
+    used_epochs = sum(item.hyper_params.epochs for item in consumed)
+    if used_epochs >= experiment.budget.max_total_epochs:
+        return f"epoch budget exhausted: {used_epochs}/{experiment.budget.max_total_epochs}"
+    terminal = [item for item in history if item.status == "succeeded"]
+    if len(terminal) >= 2 and all(item.improved is False for item in terminal[-2:]):
+        return "two consecutive rounds did not meet the minimum improvement"
+    return None
+
+
+def advance_training_campaign(
+    run_id: str,
+    *,
+    evaluator: Callable[..., Any] = evaluate_weights_on_holdout,
+    launcher: Callable[[TrainingAgentRequest], TrainingAgentRun] | None = None,
+) -> TrainingAgentRun:
+    """Evaluate one terminal job on locked holdout and idempotently launch the next round."""
+    lock_path = experiment_store.root() / f".campaign-{run_id}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(lock_path), timeout=10):
+        run = training_agent_run_store.get(run_id)
+        if run is None:
+            raise ValueError(f"training agent run not found: {run_id}")
+        if not run.job_id or not run.experiment_id:
+            raise ValueError(f"run is not an executable experiment: {run_id}")
+        job = training_job_store.get(run.job_id)
+        experiment = experiment_store.get(run.experiment_id)
+        if job is None or experiment is None:
+            raise ValueError("training job or experiment record is missing")
+        if job.status not in {"succeeded", "failed", "cancelled"}:
+            return run
+
+        if job.status != "succeeded":
+            run.analysis = analyze_training_job(job)
+            run.status = "failed"
+            run.error = job.error_message or job.error or "training failed"
+            complete_experiment(
+                experiment,
+                job,
+                run.analysis.normalized_metrics,
+                metric_source="training_validation",
+            )
+            training_agent_run_store.upsert(run)
+            return run
+
+        if run.request.dry_run:
+            run.analysis = analyze_training_job(job)
+            run.status = "completed"
+            experiment.status = "succeeded"
+            experiment.decision = "stop"
+            experiment.stop_reason = "dry-run completed; holdout evaluation and automatic next rounds are disabled"
+            experiment.evidence = {**experiment.evidence, "holdout_evaluation_status": "skipped_dry_run"}
+            experiment.updated_at = _now_iso()
+            experiment_store.upsert(experiment)
+            training_agent_run_store.upsert(run)
+            return run
+
+        already_evaluated = experiment.evidence.get("holdout_evaluation_status") == "succeeded"
+        if not already_evaluated:
+            holdout = dataset_version_store.get(experiment.holdout_dataset_id)
+            if holdout is None or not holdout.is_holdout_locked:
+                raise ValueError(f"locked holdout is unavailable: {experiment.holdout_dataset_id}")
+            if not job.weights_path:
+                raise ValueError(f"training job has no weights artifact: {job.job_id}")
+            experiment.status = "evaluating"
+            experiment.evidence = {**experiment.evidence, "holdout_evaluation_status": "running"}
+            experiment.updated_at = _now_iso()
+            experiment_store.upsert(experiment)
+            try:
+                result = evaluator(
+                    weights_path=job.weights_path,
+                    model_name=job.model_name,
+                    task=job.task,
+                    training_dataset_id=job.dataset_id,
+                    holdout=holdout,
+                )
+                holdout_metrics = _holdout_metric_dict(result)
+                if experiment.budget.primary_metric not in holdout_metrics:
+                    raise RuntimeError(
+                        f"holdout evaluator did not return primary metric: {experiment.budget.primary_metric}"
+                    )
+                experiment.evidence = {
+                    **experiment.evidence,
+                    "holdout_evaluation_status": "succeeded",
+                    "holdout_per_class": getattr(result, "per_class", {}),
+                    "holdout_raw": getattr(result, "raw", {}),
+                }
+                complete_experiment(
+                    experiment,
+                    job,
+                    holdout_metrics,
+                    metric_source="locked_holdout",
+                    training_metrics=_normalize_metrics(job.result_metrics),
+                )
+            except Exception as exc:
+                experiment.status = "failed"
+                experiment.decision = "stop"
+                experiment.stop_reason = f"holdout evaluation failed: {exc.__class__.__name__}: {exc}"
+                experiment.evidence = {
+                    **experiment.evidence,
+                    "holdout_evaluation_status": "failed",
+                    "holdout_evaluation_error": experiment.stop_reason,
+                }
+                experiment.updated_at = _now_iso()
+                experiment_store.upsert(experiment)
+                run.status = "failed"
+                run.error = experiment.stop_reason
+                run.tool_calls.append(ToolCallRecord(
+                    tool="evaluate_locked_holdout",
+                    outcome="failed",
+                    summary=experiment.stop_reason,
+                ))
+                run.updated_at = _now_iso()
+                training_agent_run_store.upsert(run)
+                return run
+
+        if run.analysis is None or run.analysis.status != "succeeded":
+            run.analysis = analyze_training_job(job)
+        run.status = "completed"
+        run.error = None
+        run.updated_at = _now_iso()
+        run.tool_calls.append(_record(
+            "evaluate_locked_holdout",
+            {"holdout_dataset_id": experiment.holdout_dataset_id},
+            f"holdout evaluation completed for {experiment.experiment_id}",
+            result={"metrics": experiment.metrics, "decision": experiment.decision},
+        ))
+        training_agent_run_store.upsert(run)
+
+        if experiment.evidence.get("next_run_id") or experiment.evidence.get("campaign_stop_reason"):
+            return run
+
+        later_round = next((
+            item for item in experiment_store.latest(limit=500)
+            if item.campaign_id == experiment.campaign_id and item.round_index > experiment.round_index
+        ), None)
+        if later_round is not None:
+            experiment.evidence = {**experiment.evidence, "next_run_id": later_round.run_id}
+            experiment_store.upsert(experiment)
+            return run
+
+        stop_reason = _campaign_stop_reason(experiment)
+        if stop_reason:
+            experiment.evidence = {**experiment.evidence, "campaign_stop_reason": stop_reason}
+            experiment_store.upsert(experiment)
+            return run
+
+        history = [
+            item for item in experiment_store.latest(limit=500)
+            if item.campaign_id == experiment.campaign_id and (
+                item.status in {"running", "evaluating", "succeeded"}
+                or (item.status == "planned" and item.job_id is not None)
+                or (item.status == "failed" and bool(item.metrics))
+            )
+        ]
+        used_epochs = sum(item.hyper_params.epochs for item in history)
+        remaining_epochs = experiment.budget.max_total_epochs - used_epochs
+        next_request = run.request.model_copy(deep=True)
+        next_request.baseline_experiment_id = (
+            experiment.experiment_id if experiment.decision == "keep"
+            else experiment.baseline_experiment_id
+        )
+        next_request.holdout_dataset_id = experiment.holdout_dataset_id
+        next_request.constraints.max_epochs = min(next_request.constraints.max_epochs, remaining_epochs)
+        next_run = (launcher or run_training_agent)(next_request)
+        if next_run.status == "failed":
+            stop_reason = f"next round failed to start: {next_run.error or 'unknown error'}"
+            experiment.evidence = {**experiment.evidence, "campaign_stop_reason": stop_reason}
+        else:
+            experiment.evidence = {**experiment.evidence, "next_run_id": next_run.run_id}
+            run.tool_calls.append(_record(
+                "launch_next_experiment_round",
+                {"campaign_id": experiment.campaign_id, "remaining_epochs": remaining_epochs},
+                f"launched {next_run.run_id}",
+                result={"run_id": next_run.run_id, "experiment_id": next_run.experiment_id},
+            ))
+            training_agent_run_store.upsert(run)
+        experiment.updated_at = _now_iso()
+        experiment_store.upsert(experiment)
+        return run
 
 
 def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
@@ -840,10 +1065,50 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                 run.error = None
         else:
             run.analysis = analyze_training_job(job)
-        if run.experiment_id and job.status in {"succeeded", "failed", "cancelled"}:
-            experiment = experiment_store.get(run.experiment_id)
-            if experiment is not None and experiment.status not in {"succeeded", "failed"}:
-                complete_experiment(experiment, job, run.analysis.normalized_metrics)
+        experiment = experiment_store.get(run.experiment_id) if run.experiment_id else None
+        if experiment is not None and job.status in {"failed", "cancelled"}:
+            if experiment.status != "failed":
+                complete_experiment(
+                    experiment,
+                    job,
+                    run.analysis.normalized_metrics,
+                    metric_source="training_validation",
+                )
+        if experiment is not None and job.status == "succeeded" and not run.request.dry_run:
+            evaluation_status = experiment.evidence.get("holdout_evaluation_status")
+            if evaluation_status == "failed":
+                run.status = "failed"
+                run.error = str(experiment.evidence.get("holdout_evaluation_error") or experiment.stop_reason)
+                run.updated_at = _now_iso()
+                training_agent_run_store.upsert(run)
+                return run
+            if evaluation_status != "succeeded":
+                if not experiment.evidence.get("campaign_advance_task_id"):
+                    try:
+                        from backend.app.tasks.training_tasks import advance_training_campaign_task
+
+                        task = advance_training_campaign_task.delay(job.job_id)
+                        experiment.status = "evaluating"
+                        experiment.evidence = {
+                            **experiment.evidence,
+                            "holdout_evaluation_status": "queued",
+                            "campaign_advance_task_id": getattr(task, "id", None),
+                        }
+                        experiment.updated_at = _now_iso()
+                        experiment_store.upsert(experiment)
+                    except Exception as exc:
+                        run.status = "failed"
+                        run.error = f"failed to enqueue locked holdout evaluation: {exc.__class__.__name__}: {exc}"
+                        run.updated_at = _now_iso()
+                        training_agent_run_store.upsert(run)
+                        return run
+                run.status = "submitted"
+                run.analysis = analyze_training_job(job)
+                run.analysis.status = "evaluating"
+                run.analysis.headline = "Training succeeded; locked holdout evaluation is pending."
+                run.updated_at = _now_iso()
+                training_agent_run_store.upsert(run)
+                return run
         if job.status == "succeeded":
             run.status = "completed"
         elif job.status in {"failed", "cancelled"}:

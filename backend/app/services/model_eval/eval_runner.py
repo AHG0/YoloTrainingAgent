@@ -7,8 +7,10 @@ from typing import Any
 import yaml  # type: ignore[import-not-found]
 from pydantic import BaseModel, Field
 
-from backend.app.models.dataset import DatasetVersion
-from backend.app.models.model_eval import ModelVersion
+from backend.app.models.dataset import DatasetSplit, DatasetVersion
+from backend.app.models.model_eval import ModelVersion, TrainingConfig
+from backend.app.services.exporters import export_dataset_to_yolo
+from backend.app.stores import autolabel_sample_store
 
 
 class DetectionBox(BaseModel):
@@ -43,11 +45,88 @@ def resolve_weights_path(model: ModelVersion) -> Path:
 
 def resolve_data_yaml(dataset: DatasetVersion) -> Path:
     if dataset.data_yaml_path and Path(dataset.data_yaml_path).exists():
-        return Path(dataset.data_yaml_path)
+        source = Path(dataset.data_yaml_path)
+        if dataset.purpose == "holdout":
+            data = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+            split_dirs = [
+                _resolve_yaml_split_path(source, data, raw)
+                for key in ("train", "val", "test")
+                for raw in ([data.get(key)] if not isinstance(data.get(key), list) else data.get(key))
+                if raw
+            ]
+            unique_dirs = list(dict.fromkeys(str(path.resolve()) for path in split_dirs if path.exists()))
+            if unique_dirs:
+                generated_dir = Path("data/agent_shared/holdout_exports") / dataset.dataset_id
+                generated_dir.mkdir(parents=True, exist_ok=True)
+                generated = dict(data)
+                generated["train"] = unique_dirs[0]
+                generated["val"] = unique_dirs
+                target = generated_dir / "data.yaml"
+                target.write_text(
+                    yaml.safe_dump(generated, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8",
+                )
+                return target
+        return source
     candidate = Path("data/agent_shared/dataset_exports") / dataset.dataset_id / "data.yaml"
     if candidate.exists():
         return candidate
+    frozen_ids = list(dict.fromkeys(dataset.split.holdout_sample_ids or dataset.split.val_sample_ids))
+    if frozen_ids:
+        evaluation_view = dataset.model_copy(deep=True)
+        evaluation_view.split = DatasetSplit(val_sample_ids=frozen_ids)
+        sample_map = {sample.sample_id: sample for sample in autolabel_sample_store.list()}
+        samples = [sample_map[sample_id] for sample_id in frozen_ids if sample_id in sample_map]
+        result = export_dataset_to_yolo(
+            evaluation_view,
+            samples,
+            Path("data/agent_shared/holdout_exports"),
+        )
+        if result.val_count <= 0:
+            raise FileNotFoundError(
+                f"locked holdout has no exportable validation samples: {dataset.dataset_id}"
+            )
+        generated = Path(result.export_root) / "data.yaml"
+        if generated.exists():
+            return generated
     raise FileNotFoundError(f"data.yaml not found for holdout dataset: {dataset.dataset_id}")
+
+
+def _resolve_yaml_split_path(source_yaml: Path, data: dict[str, Any], raw: Any) -> Path:
+    candidate = Path(str(raw))
+    if candidate.is_absolute():
+        return candidate
+    root_raw = data.get("path")
+    root = Path(str(root_raw)) if root_raw else source_yaml.parent
+    if not root.is_absolute():
+        root = source_yaml.parent / root
+    return root / candidate
+
+
+def evaluate_weights_on_holdout(
+    *,
+    weights_path: str | Path,
+    model_name: str,
+    task: str,
+    training_dataset_id: str,
+    holdout: DatasetVersion,
+    runner: "YoloEvaluationRunner | None" = None,
+) -> YoloEvalResult:
+    """Evaluate an unregistered training artifact on an immutable holdout."""
+    path = Path(weights_path)
+    if not path.exists():
+        raise FileNotFoundError(f"model weights not found: {path}")
+    transient = ModelVersion(
+        version_id=f"holdout_candidate_{path.stem}",
+        model_name=model_name,
+        task=task,
+        training_config=TrainingConfig(
+            dataset_version=training_dataset_id,
+            notes=f"weights_path={path}",
+        ),
+        description=str(path),
+    )
+    return (runner or YoloEvaluationRunner()).evaluate(transient, holdout)
 
 
 class YoloEvaluationRunner:
@@ -63,11 +142,10 @@ class YoloEvaluationRunner:
             raise FileNotFoundError(f"model weights not found: {weights_path}")
 
         data = yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}
-        root = Path(data.get("path") or data_yaml.parent)
-        val_rel = data.get("val") or "images/val"
-        val_dir = Path(val_rel)
-        if not val_dir.is_absolute():
-            val_dir = root / val_dir
+        val_values = data.get("val") or "images/val"
+        if not isinstance(val_values, list):
+            val_values = [val_values]
+        val_dirs = [_resolve_yaml_split_path(data_yaml, data, value) for value in val_values]
         names_raw = data.get("names") or {i: name for i, name in enumerate(holdout.classes)}
         if isinstance(names_raw, dict):
             names = {int(k): str(v) for k, v in names_raw.items()}
@@ -75,9 +153,13 @@ class YoloEvaluationRunner:
             names = {i: str(v) for i, v in enumerate(names_raw)}
 
         model_obj = YOLO(str(weights_path))
-        metrics_obj = model_obj.val(data=str(data_yaml), split="val", verbose=False)
-        predictions = self._predict_boxes(model_obj, val_dir, names)
-        ground_truths = self._load_ground_truths(val_dir, names, Image)
+        # Holdout evaluation runs inside a Celery worker. On Windows, nested
+        # DataLoader processes can fail to import the worker entry point and
+        # crash the evaluation, so keep this small acceptance workload in-process.
+        metrics_obj = model_obj.val(data=str(data_yaml), split="val", verbose=False, workers=0)
+        prediction_confidence = 0.25
+        predictions = self._predict_boxes(model_obj, val_dirs, names, prediction_confidence)
+        ground_truths = self._load_ground_truths(val_dirs, names, Image)
         return YoloEvalResult(
             map50=_metric(metrics_obj, ("box", "map50")),
             map50_95=_metric(metrics_obj, ("box", "map")),
@@ -86,14 +168,31 @@ class YoloEvaluationRunner:
             per_class=_per_class(metrics_obj, names),
             predictions=predictions,
             ground_truths=ground_truths,
-            raw={"data_yaml": str(data_yaml), "weights_path": str(weights_path)},
+            raw={
+                "data_yaml": str(data_yaml),
+                "weights_path": str(weights_path),
+                "prediction_confidence": prediction_confidence,
+                "evaluated_image_count": len(_image_files(val_dirs)),
+                "ground_truth_box_count": len(ground_truths),
+            },
         )
 
-    def _predict_boxes(self, model_obj: Any, val_dir: Path, names: dict[int, str]) -> list[DetectionBox]:
-        images = _image_files(val_dir)
+    def _predict_boxes(
+        self,
+        model_obj: Any,
+        val_dirs: list[Path],
+        names: dict[int, str],
+        confidence_threshold: float,
+    ) -> list[DetectionBox]:
+        images = _image_files(val_dirs)
         if not images:
             return []
-        results = model_obj.predict(source=[str(p) for p in images], conf=0.001, verbose=False, save=False)
+        results = model_obj.predict(
+            source=[str(p) for p in images],
+            conf=confidence_threshold,
+            verbose=False,
+            save=False,
+        )
         boxes: list[DetectionBox] = []
         for result in results:
             image_path = Path(getattr(result, "path", ""))
@@ -116,10 +215,16 @@ class YoloEvaluationRunner:
                 )
         return boxes
 
-    def _load_ground_truths(self, val_dir: Path, names: dict[int, str], image_module: Any) -> list[DetectionBox]:
-        labels_dir = Path(str(val_dir).replace(f"{Path.sep}images{Path.sep}", f"{Path.sep}labels{Path.sep}"))
+    def _load_ground_truths(self, val_dirs: list[Path], names: dict[int, str], image_module: Any) -> list[DetectionBox]:
         boxes: list[DetectionBox] = []
-        for image_path in _image_files(val_dir):
+        for image_path in _image_files(val_dirs):
+            parts = list(image_path.parent.parts)
+            image_positions = [index for index, part in enumerate(parts) if part.lower() == "images"]
+            if image_positions:
+                parts[image_positions[-1]] = "labels"
+                labels_dir = Path(*parts)
+            else:
+                labels_dir = image_path.parent.parent / "labels"
             label_path = labels_dir / f"{image_path.stem}.txt"
             if not label_path.exists():
                 continue
@@ -146,14 +251,15 @@ class YoloEvaluationRunner:
         return boxes
 
 
-def _image_files(directory: Path) -> list[Path]:
-    if not directory.exists():
-        return []
-    return sorted(
-        p
-        for p in directory.iterdir()
-        if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-    )
+def _image_files(directories: Path | list[Path]) -> list[Path]:
+    items = [directories] if isinstance(directories, Path) else directories
+    return sorted({
+        path
+        for directory in items
+        if directory.exists()
+        for path in directory.iterdir()
+        if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    })
 
 
 def _metric(metrics_obj: Any, attr_path: tuple[str, str]) -> float | None:

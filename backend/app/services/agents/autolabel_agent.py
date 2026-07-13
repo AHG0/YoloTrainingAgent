@@ -326,7 +326,6 @@ def quality_check(state: AutolabelState) -> AutolabelState:
             qc = _qc_object(obj, low_conf)
             obj.quality_check = qc
             all_flags.extend(qc.issue_flags)
-        status: BatchSampleSummary.__annotations__["status"]  # type: ignore[name-defined]
         status_value = "qc_failed" if all_flags else "ok"
         summaries.append(
             BatchSampleSummary(
