@@ -7,8 +7,8 @@
 from .llm_adapter import (  # noqa: F401
     LLMAdapter,
     LLMJsonParseError,
-    build_primary_llm,
     build_critic_llm,
+    build_primary_llm,
     extract_json_block,
 )
 from .vlm_adapter import (  # noqa: F401

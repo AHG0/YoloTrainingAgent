@@ -35,6 +35,10 @@ export const modelEvalApi = {
     }),
   getReport: (reportId: string) =>
     request<ModelEvalReport>(`/api/model-eval/reports/${reportId}`),
+  listReports: (limit = 20) =>
+    request<ModelEvalReport[]>(`/api/model-eval/reports?limit=${limit}`),
+  applyReport: (reportId: string) =>
+    request<ModelVersion>(`/api/model-eval/reports/${reportId}/apply`, { method: "POST" }),
   triggerReport: (payload: {
     base_version_id: string;
     candidate_version_id: string;

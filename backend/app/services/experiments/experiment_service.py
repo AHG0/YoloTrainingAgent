@@ -1,89 +1,359 @@
 """Experiment memory, comparison, and bounded iteration policy."""
 from __future__ import annotations
 
-import uuid
 import hashlib
+import json
+import math
 import threading
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime
+
 from filelock import FileLock
 
+from backend.app.core.time import now_iso
 from backend.app.models.dataset import DatasetSplit, DatasetVersion
-from backend.app.models.experiment import ExperimentRecord
+from backend.app.models.experiment import (
+    CampaignState,
+    ExperimentMemorySnapshot,
+    ExperimentRecord,
+    FailureReasonMemory,
+    ParameterEffectMemory,
+)
 from backend.app.models.training import TrainingHyperParams, TrainingJob
 from backend.app.models.training_agent import TrainingAgentRequest
-from backend.app.stores import dataset_version_store, experiment_store
-
+from backend.app.services.datasets.leakage import check_dataset_leakage
+from backend.app.stores import (
+    campaign_state_store,
+    dataset_version_store,
+    experiment_store,
+    training_agent_run_store,
+    training_job_store,
+)
 
 TUNABLE_FIELDS = ("base_weights", "epochs", "imgsz", "batch", "lr0", "patience", "device", "extra")
 _EXPERIMENT_RESERVATION_LOCK = threading.RLock()
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_iso()
+
+
+def _at_or_before(value: str, cutoff: str | None) -> bool:
+    if cutoff is None:
+        return True
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) <= datetime.fromisoformat(
+            cutoff.replace("Z", "+00:00")
+        )
+    except (TypeError, ValueError):
+        # Legacy records may contain non-standard timestamps. Retain a stable
+        # fallback without letting one malformed audit record break planning.
+        return value <= cutoff
 
 
 def dataset_lineage_root(dataset: DatasetVersion) -> str:
     current = dataset
-    seen: set[str] = set()
-    while current.parent_dataset_id and current.parent_dataset_id not in seen:
-        seen.add(current.dataset_id)
+    path: list[str] = []
+    positions: dict[str, int] = {}
+    while True:
+        if current.dataset_id in positions:
+            # Corrupt legacy lineage cycles must still map every member to one
+            # stable bucket; otherwise A->B->A yields a different root
+            # depending on which version the planner starts from.
+            return min(path[positions[current.dataset_id]:])
+        positions[current.dataset_id] = len(path)
+        path.append(current.dataset_id)
+        if not current.parent_dataset_id:
+            return current.dataset_id
         parent = dataset_version_store.get(current.parent_dataset_id)
         if parent is None:
-            break
+            return current.dataset_id
         current = parent
-    return current.dataset_id
 
 
 def changed_hyperparameter_fields(base: TrainingHyperParams, candidate: TrainingHyperParams) -> list[str]:
     return [field for field in TUNABLE_FIELDS if getattr(base, field) != getattr(candidate, field)]
 
 
-def best_baseline(task: str, lineage_root: str, metric: str = "map50_95") -> ExperimentRecord | None:
+def best_baseline(
+    task: str,
+    lineage_root: str,
+    metric: str = "map50_95",
+    *,
+    metric_source: str = "locked_holdout",
+    evaluation_dataset_id: str | None = None,
+    created_before: str | None = None,
+) -> ExperimentRecord | None:
     eligible = [
         item for item in experiment_store.by_task_and_lineage(task, lineage_root)
         if item.status == "succeeded"
         and metric in item.metrics
+        and math.isfinite(float(item.metrics[metric]))
         and item.decision != "reject"
-        and item.evidence.get("metric_source") == "locked_holdout"
+        and item.evidence.get("metric_source") == metric_source
+        and (
+            evaluation_dataset_id is None
+            or (item.development_dataset_id or item.holdout_dataset_id) == evaluation_dataset_id
+        )
+        and _at_or_before(item.created_at, created_before)
     ]
     return max(eligible, key=lambda item: item.metrics[metric], default=None)
 
 
-def history_snapshot(task: str, lineage_root: str, metric: str = "map50_95", limit: int = 10) -> dict:
-    history = experiment_store.by_task_and_lineage(task, lineage_root)
-    baseline = best_baseline(task, lineage_root, metric)
-    return {
-        "task": task,
-        "dataset_lineage_root": lineage_root,
-        "primary_metric": metric,
-        "best_baseline_experiment_id": baseline.experiment_id if baseline else None,
-        "experiments": [
-            {
-                "experiment_id": item.experiment_id,
-                "campaign_id": item.campaign_id,
-                "round_index": item.round_index,
-                "status": item.status,
-                "decision": item.decision,
-                "hypothesis": item.hypothesis,
-                "changed_fields": item.changed_fields,
-                "hyper_params": item.hyper_params.model_dump(mode="json"),
-                "metrics": item.metrics,
-                "metric_source": item.evidence.get("metric_source", "legacy_or_training_validation"),
-                "stop_reason": item.stop_reason,
-            }
-            for item in history[-limit:]
+def _failure_category(item: ExperimentRecord) -> str | None:
+    reason = (item.stop_reason or "").lower()
+    if item.status == "rejected" or item.decision == "reject":
+        return "optimization_no_gain"
+    if not reason and item.status != "failed":
+        return None
+    if any(token in reason for token in ("queue", "redis", "celery", "worker", "unavailable", "reconnect", "interrupted")):
+        return "infrastructure"
+    if any(token in reason for token in ("holdout", "evaluator", "evaluation", "reviewer", "metric")):
+        return "evaluation"
+    if any(token in reason for token in ("budget", "policy", "invalid", "constraint", "locked")):
+        return "policy"
+    if any(token in reason for token in ("cuda", "oom", "memory", "epoch", "training", "trainer", "yolo")):
+        return "training_runtime"
+    return "unknown" if item.status == "failed" or reason else None
+
+
+def experiment_memory_snapshot(
+    task: str,
+    lineage_root: str,
+    metric: str = "map50_95",
+    limit: int = 10,
+    created_before: str | None = None,
+    metric_source: str = "locked_holdout",
+    evaluation_dataset_id: str | None = None,
+) -> ExperimentMemorySnapshot:
+    """Build bounded memory from exact task/data-lineage matches only."""
+    history = [
+        item for item in experiment_store.by_task_and_lineage(task, lineage_root)
+        if _at_or_before(item.created_at, created_before)
+    ]
+    baseline = best_baseline(
+        task,
+        lineage_root,
+        metric,
+        metric_source=metric_source,
+        evaluation_dataset_id=evaluation_dataset_id,
+        created_before=created_before,
+    )
+    comparable_history = [
+        item for item in history
+        if item.status == "succeeded"
+        and metric in item.metrics
+        and math.isfinite(float(item.metrics[metric]))
+        and item.evidence.get("metric_source") == metric_source
+        and (
+            evaluation_dataset_id is None
+            or (item.development_dataset_id or item.holdout_dataset_id) == evaluation_dataset_id
+        )
+        and item.holdout_locked
+    ]
+    effects: dict[str, dict] = {}
+    for item in history:
+        delta = item.metric_deltas.get(metric)
+        comparable = bool(
+            delta is not None
+            and item.evidence.get("metric_source") == metric_source
+            and (
+                evaluation_dataset_id is None
+                or (item.development_dataset_id or item.holdout_dataset_id) == evaluation_dataset_id
+            )
+            and item.holdout_locked
+        )
+        for field in item.changed_fields:
+            entry = effects.setdefault(field, {
+                "trials": 0, "comparable_trials": 0, "improved_trials": 0,
+                "confounded_trials": 0, "deltas": [], "last_experiment_id": None,
+            })
+            entry["trials"] += 1
+            entry["confounded_trials"] += int(len(item.changed_fields) > 1)
+            entry["last_experiment_id"] = item.experiment_id
+            if comparable:
+                entry["comparable_trials"] += 1
+                entry["improved_trials"] += int(item.improved is True)
+                entry["deltas"].append(delta)
+
+    failures: dict[str, list[str]] = {}
+    for item in history:
+        category = _failure_category(item)
+        if category:
+            failures.setdefault(category, []).append(item.stop_reason or f"experiment status={item.status}")
+
+    configuration_groups: dict[str, dict] = {}
+    for item in comparable_history:
+        hyper_params = item.hyper_params.model_dump(mode="json")
+        # Training seed measures repeatability; it must not split an otherwise
+        # identical configuration into separate evidence groups. Device is a
+        # runtime placement choice and is treated the same way.
+        signature_params = {
+            key: value for key, value in hyper_params.items()
+            if key not in {"seed", "device"}
+        }
+        signature = json.dumps(signature_params, ensure_ascii=False, sort_keys=True)
+        group = configuration_groups.setdefault(signature, {
+            "hyper_params": signature_params,
+            "metrics": [],
+            "gpu_hours": [],
+            "experiment_ids": [],
+            "seeds": [],
+            "planner_strategies": [],
+        })
+        group["metrics"].append(float(item.metrics[metric]))
+        group["experiment_ids"].append(item.experiment_id)
+        group["seeds"].append(item.hyper_params.seed)
+        run = training_agent_run_store.get(item.run_id)
+        planner_strategy = item.evidence.get("planner_strategy") or (
+            run.request.planner_strategy if run is not None else None
+        )
+        if planner_strategy:
+            group["planner_strategies"].append(planner_strategy)
+        job = training_job_store.get(item.job_id) if item.job_id else None
+        if job is not None and job.elapsed_ms > 0:
+            group["gpu_hours"].append(job.elapsed_ms / 3_600_000)
+
+    top_configurations: list[dict] = []
+    for group in configuration_groups.values():
+        values = group["metrics"]
+        observations = len(values)
+        mean_metric = sum(values) / observations
+        variance = sum((value - mean_metric) ** 2 for value in values) / observations
+        std_metric = math.sqrt(variance)
+        # A lower-confidence score prevents one noisy run from looking as
+        # trustworthy as a replicated configuration while keeping the raw
+        # mean and best values visible to the LLM and audit UI.
+        confidence_penalty = max(std_metric, 0.02) / math.sqrt(observations)
+        confidence_adjusted_metric = mean_metric - confidence_penalty
+        mean_gpu_hours = (
+            sum(group["gpu_hours"]) / len(group["gpu_hours"])
+            if group["gpu_hours"] else None
+        )
+        top_configurations.append({
+            "hyper_params": group["hyper_params"],
+            "observations": observations,
+            "mean_metric": round(mean_metric, 8),
+            "std_metric": round(std_metric, 8),
+            "best_metric": round(max(values), 8),
+            "worst_metric": round(min(values), 8),
+            "confidence_adjusted_metric": round(confidence_adjusted_metric, 8),
+            "uncertainty_penalty": round(confidence_penalty, 8),
+            "mean_gpu_hours": round(mean_gpu_hours, 8) if mean_gpu_hours is not None else None,
+            "metric_per_gpu_hour": (
+                round(mean_metric / mean_gpu_hours, 8)
+                if mean_gpu_hours is not None and mean_gpu_hours > 0 else None
+            ),
+            "experiment_ids": group["experiment_ids"],
+            "seeds": sorted(set(group["seeds"])),
+            "planner_strategies": sorted(set(group["planner_strategies"])),
+        })
+    top_configurations.sort(
+        key=lambda item: (item["confidence_adjusted_metric"], item["mean_metric"], item["observations"]),
+        reverse=True,
+    )
+
+    def experiment_summary(item: ExperimentRecord) -> dict:
+        job = training_job_store.get(item.job_id) if item.job_id else None
+        run = training_agent_run_store.get(item.run_id)
+        return {
+            "experiment_id": item.experiment_id,
+            "campaign_id": item.campaign_id,
+            "round_index": item.round_index,
+            "status": item.status,
+            "decision": item.decision,
+            "hypothesis": item.hypothesis,
+            "changed_fields": item.changed_fields,
+            "hyper_params": item.hyper_params.model_dump(mode="json"),
+            "metrics": item.metrics,
+            "metric_delta": item.metric_deltas.get(metric),
+            "metric_source": item.evidence.get("metric_source", "legacy_or_training_validation"),
+            "planner_strategy": item.evidence.get("planner_strategy") or (
+                run.request.planner_strategy if run is not None else None
+            ),
+            "benchmark_id": item.evidence.get("benchmark_id") or (
+                run.request.benchmark_id if run is not None else None
+            ),
+            "elapsed_ms": job.elapsed_ms if job is not None else None,
+            "stop_reason": item.stop_reason,
+        }
+
+    return ExperimentMemorySnapshot(
+        task=task,
+        dataset_lineage_root=lineage_root,
+        primary_metric=metric,
+        total_experiments=len(history),
+        successful_experiments=sum(item.status == "succeeded" for item in history),
+        failed_experiments=sum(item.status == "failed" for item in history),
+        comparable_experiments=len(comparable_history),
+        excluded_experiments=len(history) - len(comparable_history),
+        best_baseline_experiment_id=baseline.experiment_id if baseline else None,
+        parameter_effects=[
+            ParameterEffectMemory(
+                parameter=field,
+                trials=value["trials"],
+                comparable_trials=value["comparable_trials"],
+                improved_trials=value["improved_trials"],
+                confounded_trials=value["confounded_trials"],
+                average_metric_delta=(round(sum(value["deltas"]) / len(value["deltas"]), 8) if value["deltas"] else None),
+                best_metric_delta=max(value["deltas"], default=None),
+                worst_metric_delta=min(value["deltas"], default=None),
+                last_experiment_id=value["last_experiment_id"],
+            )
+            for field, value in sorted(effects.items())
         ],
-    }
+        failure_reasons=[
+            FailureReasonMemory(category=category, count=len(reasons), examples=list(dict.fromkeys(reasons))[-3:])
+            for category, reasons in sorted(failures.items())
+        ],
+        top_configurations=top_configurations[:limit],
+        # Only evaluation-compatible trials are exposed as planning evidence.
+        # Incompatible legacy trials still contribute to aggregate audit counts
+        # and failure memory, but can no longer steer a new protocol's planner.
+        experiments=[experiment_summary(item) for item in comparable_history[-limit:]],
+    )
+
+
+def history_snapshot(
+    task: str,
+    lineage_root: str,
+    metric: str = "map50_95",
+    limit: int = 10,
+    created_before: str | None = None,
+    metric_source: str = "locked_holdout",
+    evaluation_dataset_id: str | None = None,
+) -> dict:
+    """Compatibility API returning the structured memory as JSON."""
+    return experiment_memory_snapshot(
+        task,
+        lineage_root,
+        metric,
+        limit,
+        created_before=created_before,
+        metric_source=metric_source,
+        evaluation_dataset_id=evaluation_dataset_id,
+    ).model_dump(mode="json")
 
 
 def _consumes_experiment_budget(item: ExperimentRecord) -> bool:
-    """Count actual optimization attempts, not abandoned submissions."""
+    """Count active reservations and actual optimization attempts.
+
+    A newly persisted ``planned`` record is a reservation.  Excluding it opens
+    a race where two API requests for the same campaign both reserve the same
+    round before either one attaches its training job.  Submission failures are
+    changed to ``rejected`` by the agent and then release the reservation.
+    """
     if item.status in {"running", "evaluating", "succeeded"}:
         return True
     if item.status == "planned":
-        return item.job_id is not None
+        return True
     if item.status == "failed":
-        return bool(item.metrics)
+        if item.metrics:
+            return True
+        # Queue/broker failures did not start a paid experiment and may be
+        # retried. Runtime/evaluation failures with an attached job consumed a
+        # real round even when no final metric was produced.
+        return bool(item.job_id) and _failure_category(item) != "infrastructure"
     return False
 
 
@@ -92,11 +362,34 @@ def validate_experiment_policy(
     dataset: DatasetVersion,
     candidate: TrainingHyperParams,
 ) -> tuple[DatasetVersion, ExperimentRecord | None, list[str], int]:
-    holdout = resolve_locked_holdout(request, dataset)
+    separated = _uses_separated_evaluation(request)
+    holdout = resolve_development_dataset(request, dataset) if separated else resolve_locked_holdout(request, dataset)
+    release_holdout = resolve_release_holdout(request, dataset) if separated else holdout
+    if not separated and holdout.dataset_id == dataset.dataset_id and not (
+        dataset.source_type == "autolabel_snapshot"
+        and bool(dataset.split.holdout_sample_ids)
+    ):
+        raise ValueError(
+            "training dataset and locked holdout must be separate, unless an internal snapshot "
+            "contains an explicitly frozen and disjoint holdout split"
+        )
     if holdout.task != request.task:
         raise ValueError("holdout dataset task does not match the training task")
     if not holdout.is_holdout_locked:
-        raise ValueError("execute mode requires an immutable holdout dataset (is_holdout_locked=true)")
+        if not (separated and holdout.dataset_id == dataset.dataset_id):
+            raise ValueError("execute mode requires an immutable evaluation dataset")
+    if separated:
+        leakage_reports = [check_dataset_leakage(dataset, release_holdout, content_hash=True)]
+        if holdout.dataset_id != dataset.dataset_id:
+            leakage_reports.append(check_dataset_leakage(holdout, release_holdout, content_hash=True))
+        blocked = next((report for report in leakage_reports if report.blocking), None)
+        if blocked:
+            raise ValueError(
+                "release holdout leakage check did not pass: "
+                f"report={blocked.report_id}, status={blocked.status}, "
+                f"id_overlap={len(blocked.overlapping_sample_ids)}, "
+                f"content_overlap={len(blocked.overlapping_content_hashes)}"
+            )
 
     lineage = dataset_lineage_root(dataset)
     history = experiment_store.by_task_and_lineage(request.task, lineage)
@@ -105,14 +398,44 @@ def validate_experiment_policy(
         baseline = experiment_store.get(request.baseline_experiment_id)
         if baseline is None:
             raise ValueError(f"baseline experiment not found: {request.baseline_experiment_id}")
-        if baseline.evidence.get("metric_source") != "locked_holdout":
-            raise ValueError("baseline experiment is not based on locked holdout metrics")
-        if baseline.holdout_dataset_id != holdout.dataset_id:
-            raise ValueError("baseline experiment used a different locked holdout dataset")
+        if baseline.task != request.task or baseline.dataset_lineage_root != lineage:
+            raise ValueError("baseline experiment does not match the requested task and dataset lineage")
+        if baseline.status != "succeeded" or baseline.decision == "reject":
+            raise ValueError("baseline experiment must be a succeeded, retained experiment")
+        if request.experiment_budget.primary_metric not in baseline.metrics:
+            raise ValueError(
+                "baseline experiment does not contain the campaign primary metric: "
+                f"{request.experiment_budget.primary_metric}"
+            )
+        expected_source = "development_validation" if separated else "locked_holdout"
+        if baseline.evidence.get("metric_source") != expected_source:
+            raise ValueError(f"baseline experiment is not based on {expected_source} metrics")
+        if (baseline.development_dataset_id or baseline.holdout_dataset_id) != holdout.dataset_id:
+            raise ValueError("baseline experiment used a different development evaluation dataset")
     else:
-        baseline = best_baseline(request.task, lineage, request.experiment_budget.primary_metric)
+        baseline = best_baseline(
+            request.task,
+            lineage,
+            request.experiment_budget.primary_metric,
+            metric_source="development_validation" if separated else "locked_holdout",
+            evaluation_dataset_id=holdout.dataset_id if separated else None,
+            created_before=request.history_cutoff_at,
+        )
 
     campaign_history = [item for item in history if item.campaign_id == request.campaign_id]
+    if campaign_history and request.campaign_id != "legacy":
+        canonical_budget = min(campaign_history, key=lambda item: item.round_index).budget
+        if request.experiment_budget != canonical_budget:
+            raise ValueError(
+                "campaign experiment budget is immutable after the first round; "
+                "start a new campaign to use different limits"
+            )
+    persisted_state = campaign_state_store.get(request.campaign_id)
+    if persisted_state is not None and persisted_state.status in {"stopped", "completed", "failed"}:
+        raise ValueError(
+            f"campaign is terminal: status={persisted_state.status}; "
+            f"reason={persisted_state.stop_reason or 'controller closed the campaign'}"
+        )
     budget_history = [item for item in campaign_history if _consumes_experiment_budget(item)]
     rounds = len(budget_history)
     total_epochs = sum(item.hyper_params.epochs for item in budget_history)
@@ -122,9 +445,89 @@ def validate_experiment_policy(
         raise ValueError(
             f"experiment epoch budget exceeded: {total_epochs}+{candidate.epochs}>{request.experiment_budget.max_total_epochs}"
         )
+    active = next(
+        (item for item in campaign_history if item.status in {"planned", "running", "evaluating"}),
+        None,
+    )
+    if active is not None:
+        raise ValueError(
+            "campaign already has an active experiment; wait for the previous round to finish: "
+            f"experiment_id={active.experiment_id}, status={active.status}"
+        )
     changed = changed_hyperparameter_fields(baseline.hyper_params, candidate) if baseline else []
     next_round_index = max((item.round_index for item in campaign_history), default=0) + 1
     return holdout, baseline, changed, next_round_index
+
+
+def _uses_separated_evaluation(request: TrainingAgentRequest) -> bool:
+    if request.evaluation_protocol == "separated_v2":
+        return True
+    if request.evaluation_protocol == "legacy_locked_holdout":
+        return False
+    return bool(request.development_dataset_id or request.release_holdout_dataset_id)
+
+
+def resolve_development_dataset(
+    request: TrainingAgentRequest, dataset: DatasetVersion
+) -> DatasetVersion:
+    if request.development_dataset_id:
+        development = dataset_version_store.get(request.development_dataset_id)
+        if development is None:
+            raise ValueError(f"development dataset not found: {request.development_dataset_id}")
+        if development.task != request.task:
+            raise ValueError("development dataset task does not match the training task")
+        if development.dataset_id == dataset.dataset_id and (
+            development.data_yaml_path or development.split.val_sample_ids
+        ):
+            return development
+        if development.evaluation_role != "development" or not development.is_holdout_locked:
+            raise ValueError("development dataset must be a locked evaluation_role='development' version")
+        return development
+    # A versioned training dataset's validation split is the default tuning
+    # surface. It is never accepted as the blind release holdout.
+    if dataset.data_yaml_path or dataset.split.val_sample_ids:
+        return dataset
+    candidates = [
+        item for item in dataset_version_store.list()
+        if item.task == request.task
+        and item.evaluation_role == "development"
+        and item.is_holdout_locked
+    ]
+    if candidates:
+        return max(candidates, key=lambda item: item.created_at)
+    raise ValueError("separated evaluation requires a development dataset or a training validation split")
+
+
+def resolve_release_holdout(
+    request: TrainingAgentRequest, dataset: DatasetVersion
+) -> DatasetVersion:
+    requested_id = request.release_holdout_dataset_id
+    if requested_id:
+        release = dataset_version_store.get(requested_id)
+        if release is None:
+            raise ValueError(f"release holdout dataset not found: {requested_id}")
+        candidates = [release]
+    else:
+        candidates = [
+            item for item in dataset_version_store.list()
+            if item.task == request.task
+            and item.evaluation_role == "release"
+            and item.is_holdout_locked
+            and item.blind
+        ]
+    if not candidates:
+        raise ValueError(
+            "separated evaluation requires a blind release holdout; register a locked "
+            "DatasetVersion with evaluation_role='release' and blind=true"
+        )
+    release = max(candidates, key=lambda item: item.created_at)
+    if release.task != request.task:
+        raise ValueError("release holdout task does not match the training task")
+    if release.evaluation_role != "release" or not release.is_holdout_locked or not release.blind:
+        raise ValueError("release holdout must be locked, blind, and evaluation_role='release'")
+    if release.dataset_id == dataset.dataset_id:
+        raise ValueError("release holdout must be separate from training data")
+    return release
 
 
 def resolve_locked_holdout(request: TrainingAgentRequest, dataset: DatasetVersion) -> DatasetVersion:
@@ -141,12 +544,12 @@ def resolve_locked_holdout(request: TrainingAgentRequest, dataset: DatasetVersio
                 "with is_holdout_locked=true before execute mode"
             )
         return explicit
-    if dataset.is_holdout_locked:
-        return dataset
     lineage = dataset_lineage_root(dataset)
     candidates = [
         item for item in dataset_version_store.list()
-        if item.task == request.task and item.is_holdout_locked
+        if item.task == request.task
+        and item.is_holdout_locked
+        and item.dataset_id != dataset.dataset_id
     ]
     related = [item for item in candidates if dataset_lineage_root(item) == lineage]
     pool = related or candidates
@@ -163,6 +566,7 @@ def resolve_locked_holdout(request: TrainingAgentRequest, dataset: DatasetVersio
             dataset_id=snapshot_id,
             task=dataset.task,
             source_type=dataset.source_type,
+            purpose="holdout",
             source_uri=dataset.source_uri,
             data_yaml_path=dataset.data_yaml_path,
             parent_dataset_id=dataset.dataset_id,
@@ -192,6 +596,11 @@ def create_experiment(
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with _EXPERIMENT_RESERVATION_LOCK, FileLock(str(lock_path), timeout=10):
         holdout, baseline, changed, round_index = validate_experiment_policy(request, dataset, hyper_params)
+        separated = _uses_separated_evaluation(request)
+        release_holdout = resolve_release_holdout(request, dataset) if separated else holdout
+        leakage_reports = [check_dataset_leakage(dataset, release_holdout, content_hash=True)] if separated else []
+        if separated and holdout.dataset_id != dataset.dataset_id:
+            leakage_reports.append(check_dataset_leakage(holdout, release_holdout, content_hash=True))
         record = ExperimentRecord(
             experiment_id=f"exp_{uuid.uuid4().hex[:12]}",
             run_id=run_id,
@@ -200,7 +609,10 @@ def create_experiment(
             dataset_id=dataset.dataset_id,
             dataset_lineage_root=dataset_lineage_root(dataset),
             holdout_dataset_id=holdout.dataset_id,
-            holdout_locked=True,
+            holdout_locked=holdout.is_holdout_locked or holdout.dataset_id == dataset.dataset_id,
+            development_dataset_id=holdout.dataset_id if separated else None,
+            release_holdout_dataset_id=release_holdout.dataset_id if separated else None,
+            evaluation_protocol="separated_v2" if separated else "legacy_locked_holdout",
             round_index=round_index,
             baseline_experiment_id=baseline.experiment_id if baseline else None,
             hypothesis=hypothesis,
@@ -210,10 +622,21 @@ def create_experiment(
             evidence={
                 "baseline_metrics": baseline.metrics if baseline else {},
                 "policy": "full-configuration",
+                "planner_strategy": request.planner_strategy,
+                "benchmark_id": request.benchmark_id,
+                "benchmark_trial_id": request.benchmark_trial_id,
+                "history_cutoff_at": request.history_cutoff_at,
                 "changed_fields": changed,
+                "development_dataset_id": holdout.dataset_id if separated else None,
+                "release_holdout_dataset_id": release_holdout.dataset_id if separated else None,
+                "release_holdout_blind": release_holdout.blind if separated else False,
+                **({"leakage_report": leakage_reports[0].model_dump(mode="json")} if leakage_reports else {}),
+                **({"leakage_reports": [item.model_dump(mode="json") for item in leakage_reports]} if leakage_reports else {}),
             },
         )
-        return experiment_store.upsert(record)
+        saved = experiment_store.upsert(record)
+        sync_campaign_state(record.campaign_id)
+        return saved
 
 
 def complete_experiment(
@@ -224,15 +647,21 @@ def complete_experiment(
     metric_source: str = "training_validation",
     training_metrics: dict[str, float] | None = None,
 ) -> ExperimentRecord:
+    finite_metrics = {
+        key: float(value)
+        for key, value in metrics.items()
+        if math.isfinite(float(value))
+    }
     record.job_id = job.job_id
     record.status = "succeeded" if job.status == "succeeded" else "failed"
-    record.metrics = metrics
+    record.metrics = finite_metrics
     record.evidence = {
         **record.evidence,
         "metric_source": metric_source,
         "holdout_dataset_id": record.holdout_dataset_id,
         **({"training_metrics": training_metrics} if training_metrics is not None else {}),
-        **({"holdout_metrics": metrics} if metric_source == "locked_holdout" else {}),
+        **({"holdout_metrics": finite_metrics} if metric_source == "locked_holdout" else {}),
+        **({"development_metrics": finite_metrics} if metric_source == "development_validation" else {}),
     }
     baseline = experiment_store.get(record.baseline_experiment_id) if record.baseline_experiment_id else None
     baseline_source = baseline.evidence.get("metric_source", "training_validation") if baseline else None
@@ -240,13 +669,28 @@ def complete_experiment(
         baseline
         and baseline_source == metric_source
         and (
-            metric_source != "locked_holdout"
-            or baseline.holdout_dataset_id == record.holdout_dataset_id
+            metric_source not in {"locked_holdout", "development_validation"}
+            or (baseline.development_dataset_id or baseline.holdout_dataset_id)
+            == (record.development_dataset_id or record.holdout_dataset_id)
         )
     )
-    if baseline and comparable_baseline:
-        keys = set(metrics) & set(baseline.metrics)
-        record.metric_deltas = {key: round(metrics[key] - baseline.metrics[key], 8) for key in keys}
+    if job.status != "succeeded":
+        record.improved = False
+        record.decision = "stop"
+        record.stop_reason = job.error_message or job.error or "training job did not succeed"
+    elif record.budget.primary_metric not in finite_metrics:
+        record.improved = False
+        record.decision = "stop"
+        record.stop_reason = (
+            f"primary metric missing from experiment result: {record.budget.primary_metric}"
+        )
+    elif baseline and comparable_baseline:
+        keys = set(finite_metrics) & set(baseline.metrics)
+        record.metric_deltas = {
+            key: round(finite_metrics[key] - baseline.metrics[key], 8)
+            for key in keys
+            if math.isfinite(float(baseline.metrics[key]))
+        }
         primary = record.budget.primary_metric
         delta = record.metric_deltas.get(primary)
         record.improved = delta is not None and delta >= record.budget.min_improvement
@@ -264,4 +708,77 @@ def complete_experiment(
                 f"incomparable metric source or holdout: baseline_source={baseline_source}"
             )
     record.updated_at = _now_iso()
-    return experiment_store.upsert(record)
+    saved = experiment_store.upsert(record)
+    sync_campaign_state(record.campaign_id)
+    return saved
+
+
+def sync_campaign_state(campaign_id: str) -> CampaignState | None:
+    experiments = sorted(
+        experiment_store.list(lambda item: item.campaign_id == campaign_id),
+        key=lambda item: item.round_index,
+    )
+    if not experiments:
+        return None
+    first = experiments[0]
+    previous = campaign_state_store.get(campaign_id)
+    consumed = [item for item in experiments if _consumes_experiment_budget(item)]
+    terminal = [item for item in experiments if item.status in {"succeeded", "failed", "rejected"}]
+    used_ms = 0
+    for item in consumed:
+        job = training_job_store.get(item.job_id) if item.job_id else None
+        used_ms += int(job.elapsed_ms if job else 0)
+    comparable = [
+        item for item in experiments
+        if item.status == "succeeded"
+        and item.decision == "keep"
+        and first.budget.primary_metric in item.metrics
+        and math.isfinite(float(item.metrics[first.budget.primary_metric]))
+    ]
+    best = max(comparable, key=lambda item: item.metrics[first.budget.primary_metric], default=None)
+    no_improvement = 0
+    for item in reversed(terminal):
+        if item.improved is False:
+            no_improvement += 1
+        else:
+            break
+    state = CampaignState(
+        campaign_id=campaign_id,
+        task=first.task,
+        dataset_id=first.dataset_id,
+        status=previous.status if previous else "active",
+        budget=first.budget,
+        used_rounds=len(consumed),
+        used_epochs=sum(item.hyper_params.epochs for item in consumed),
+        used_gpu_hours=round(used_ms / 3_600_000, 6),
+        failed_rounds=sum(item.status == "failed" for item in terminal),
+        consecutive_no_improvement=no_improvement,
+        best_experiment_id=best.experiment_id if best else None,
+        best_metric=best.metrics.get(first.budget.primary_metric) if best else None,
+        last_experiment_id=experiments[-1].experiment_id,
+        created_at=previous.created_at if previous else first.created_at,
+        updated_at=_now_iso(),
+    )
+    reasons: list[str] = []
+    if state.used_rounds >= state.budget.max_rounds:
+        reasons.append(f"round budget exhausted: {state.used_rounds}/{state.budget.max_rounds}")
+    if state.used_epochs >= state.budget.max_total_epochs:
+        reasons.append(f"epoch budget exhausted: {state.used_epochs}/{state.budget.max_total_epochs}")
+    if state.used_gpu_hours >= state.budget.max_gpu_hours:
+        reasons.append(f"GPU-hour budget exhausted: {state.used_gpu_hours:.3f}/{state.budget.max_gpu_hours:.3f}")
+    if state.failed_rounds > 0 and state.failed_rounds >= state.budget.max_failed_rounds:
+        reasons.append(f"failed-round budget exhausted: {state.failed_rounds}/{state.budget.max_failed_rounds}")
+    if state.consecutive_no_improvement >= state.budget.no_improvement_patience:
+        reasons.append(
+            "no-improvement patience exhausted: "
+            f"{state.consecutive_no_improvement}/{state.budget.no_improvement_patience}"
+        )
+    if reasons:
+        state.status = "stopped"
+        state.next_action = "release_review" if state.best_experiment_id else "stop"
+        state.stop_reason = "; ".join(reasons)
+    elif any(item.status in {"planned", "running", "evaluating"} for item in experiments):
+        state.next_action = "wait"
+    else:
+        state.next_action = "launch"
+    return campaign_state_store.upsert(state)

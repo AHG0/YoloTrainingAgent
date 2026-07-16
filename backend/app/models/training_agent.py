@@ -1,18 +1,18 @@
 """Contracts for the autonomous YOLO training agent."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Literal
 import uuid
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from backend.app.models.training import TrainingHyperParams
+from backend.app.core.time import now_iso
 from backend.app.models.experiment import ExperimentBudget
+from backend.app.models.training import TrainingHyperParams
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_iso()
 
 
 def _new_campaign_id() -> str:
@@ -24,7 +24,7 @@ class TrainingAgentConstraints(BaseModel):
     max_batch: int = Field(default=32, ge=1, le=256)
     preferred_model: str | None = None
     device: str = "auto"
-    seed: int = Field(default=0, ge=0)
+    seed: int = Field(default=0, ge=0, le=2_147_483_647)
 
 
 class TrainingAgentRequest(BaseModel):
@@ -33,11 +33,18 @@ class TrainingAgentRequest(BaseModel):
     objective: str = "maximize balanced detection quality"
     dataset_id: str | None = None
     mode: Literal["plan", "execute"] = "plan"
-    dry_run: bool = False
     use_llm_planner: bool = True
     constraints: TrainingAgentConstraints = Field(default_factory=TrainingAgentConstraints)
     holdout_dataset_id: str | None = None
+    development_dataset_id: str | None = None
+    release_holdout_dataset_id: str | None = None
+    evaluation_protocol: Literal["auto", "legacy_locked_holdout", "separated_v2"] = "auto"
     baseline_experiment_id: str | None = None
+    benchmark_id: str | None = None
+    benchmark_trial_id: str | None = None
+    history_cutoff_at: str | None = None
+    planner_strategy: Literal["agent", "fixed", "optuna_tpe"] = "agent"
+    candidate_hyper_params: TrainingHyperParams | None = None
     experiment_budget: ExperimentBudget = Field(default_factory=ExperimentBudget)
 
 
@@ -81,12 +88,13 @@ class TrainingResultAnalysis(BaseModel):
 
 class TrainingAgentRun(BaseModel):
     run_id: str
-    status: Literal["planned", "submitted", "completed", "failed"]
+    status: Literal["planning", "planned", "submitted", "completed", "failed"]
     request: TrainingAgentRequest
     plan: TrainingPlan | None = None
     job_id: str | None = None
     experiment_id: str | None = None
     analysis: TrainingResultAnalysis | None = None
+    planning_task_id: str | None = None
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     error: str | None = None
     created_at: str = Field(default_factory=_now_iso)

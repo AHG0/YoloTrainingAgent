@@ -1,6 +1,7 @@
 """Versioned decision-space registry for policy-constrained YOLO planning."""
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
@@ -61,6 +62,16 @@ def effective_decision_space(
     registry = load_training_decision_space()
     parameters = {name: rule.model_dump(mode="json") for name, rule in registry.parameters.items()}
     parameters["dataset_id"]["values"] = sorted(set(dataset_ids))
+    preferred_model = getattr(constraints, "preferred_model", None)
+    if preferred_model:
+        approved = parameters["base_weights"]["values"]
+        if preferred_model not in approved:
+            raise ValueError(
+                f"preferred_model is outside the approved YOLO allowlist: {preferred_model}"
+            )
+        # ``preferred_model`` is a user constraint, not a planner hint.  Keep
+        # the schema and the server-side validator on the same singleton set.
+        parameters["base_weights"]["values"] = [preferred_model]
     for name, rule in registry.parameters.items():
         if rule.user_cap:
             cap = getattr(constraints, rule.user_cap)
@@ -80,7 +91,11 @@ def final_action_schema(*, constraints: Any, dataset_ids: list[str]) -> dict[str
     snapshot = effective_decision_space(constraints=constraints, dataset_ids=dataset_ids)
     rules = snapshot["parameters"]
     properties: dict[str, Any] = {}
-    for name in ("dataset_id", "base_weights", "epochs", "imgsz", "batch", "lr0", "patience"):
+    action_fields = (
+        "dataset_id", "base_weights", "epochs", "imgsz", "batch", "lr0", "patience",
+        "optimizer", "weight_decay", "warmup_epochs", "freeze", "augmentation_profile",
+    )
+    for name in action_fields:
         rule = rules[name]
         schema: dict[str, Any] = {"type": rule["type"]}
         if rule.get("values"):
@@ -95,11 +110,16 @@ def final_action_schema(*, constraints: Any, dataset_ids: list[str]) -> dict[str
         if rule.get("multiple_of") is not None:
             schema["multipleOf"] = rule["multiple_of"]
         properties[name] = schema
-    properties["rationale"] = {"type": "string", "minLength": 1}
+    # A bounded rationale is enough for auditability and prevents small local
+    # models from exhausting their output budget before closing the JSON.
+    properties["rationale"] = {"type": "string", "minLength": 1, "maxLength": 240}
+    required = [
+        "dataset_id", "base_weights", "epochs", "imgsz", "batch", "lr0", "patience", "rationale",
+    ]
     return {
         "type": "object",
         "properties": properties,
-        "required": [*properties],
+        "required": required,
         "additionalProperties": False,
     }
 
@@ -113,12 +133,29 @@ def validate_decision(
     snapshot = effective_decision_space(constraints=constraints, dataset_ids=dataset_ids)
     rules = snapshot["parameters"]
     violations: list[dict[str, str]] = []
-    for name in ("dataset_id", "base_weights"):
-        if payload.get(name) not in rules[name]["values"]:
+    optional_fields = {"optimizer", "augmentation_profile", "weight_decay", "warmup_epochs", "freeze"}
+    for name in ("dataset_id", "base_weights", "optimizer", "augmentation_profile"):
+        if name in optional_fields and name not in payload:
+            continue
+        value = payload.get(name)
+        if not isinstance(value, str):
+            violations.append({"field": name, "code": "invalid_type"})
+        elif value not in rules[name]["values"]:
             violations.append({"field": name, "code": "not_in_candidates"})
-    for name in ("epochs", "imgsz", "batch", "lr0", "patience"):
+    for name in ("epochs", "imgsz", "batch", "lr0", "patience", "weight_decay", "warmup_epochs", "freeze"):
+        if name in optional_fields and name not in payload:
+            continue
         value = payload.get(name)
         rule = rules[name]
+        expected_type = rule.get("type")
+        valid_number = (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        )
+        if not valid_number or (expected_type == "integer" and not isinstance(value, int)):
+            violations.append({"field": name, "code": "invalid_type"})
+            continue
         minimum = rule.get("minimum")
         exclusive_minimum = rule.get("exclusive_minimum")
         maximum = rule.get("effective_maximum", rule.get("maximum"))
@@ -130,8 +167,19 @@ def validate_decision(
             violations.append({"field": name, "code": "above_maximum"})
         if rule.get("multiple_of") and value % rule["multiple_of"]:
             violations.append({"field": name, "code": "invalid_multiple"})
-    if payload.get("patience", 0) > payload.get("epochs", 0):
+    patience = payload.get("patience")
+    epochs = payload.get("epochs")
+    if (
+        isinstance(patience, int)
+        and not isinstance(patience, bool)
+        and isinstance(epochs, int)
+        and not isinstance(epochs, bool)
+        and patience > epochs
+    ):
         violations.append({"field": "patience", "code": "exceeds_epochs"})
+    warmup = payload.get("warmup_epochs")
+    if isinstance(warmup, (int, float)) and isinstance(epochs, int) and warmup > epochs:
+        violations.append({"field": "warmup_epochs", "code": "exceeds_epochs"})
     evidence = {
         "decision_space_version": snapshot["version"],
         "validation": "passed" if not violations else "rejected",
@@ -145,3 +193,62 @@ def validate_decision(
         ) else ""
         raise ValueError(f"decision violates registered decision space;{compatibility} {details}")
     return evidence
+
+
+def validate_recoverable_decision(
+    payload: dict[str, Any],
+    *,
+    constraints: Any,
+    dataset_ids: list[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Normalize only unambiguous relation conflicts, then apply the full policy.
+
+    This is intentionally narrower than repairing arbitrary model output.  It is
+    used by the bounded JSON protocol recovery path, where ``patience`` greater
+    than a deliberately small epoch budget has one safe interpretation: early
+    stopping cannot wait longer than the run itself.
+    """
+    raw = deepcopy(payload)
+    normalized = deepcopy(payload)
+    corrections: list[dict[str, Any]] = []
+    epochs = normalized.get("epochs")
+    patience = normalized.get("patience")
+    patience_rule = effective_decision_space(
+        constraints=constraints,
+        dataset_ids=dataset_ids,
+    )["parameters"]["patience"]
+    patience_minimum = patience_rule.get("minimum")
+    patience_maximum = patience_rule.get("effective_maximum", patience_rule.get("maximum"))
+    patience_has_valid_local_range = (
+        isinstance(patience, int)
+        and not isinstance(patience, bool)
+        and (patience_minimum is None or patience >= patience_minimum)
+        and (patience_maximum is None or patience <= patience_maximum)
+    )
+    if (
+        isinstance(epochs, int)
+        and not isinstance(epochs, bool)
+        and patience_has_valid_local_range
+        and patience > epochs
+    ):
+        normalized["patience"] = epochs
+        corrections.append({
+            "field": "patience",
+            "rule": "patience<=epochs",
+            "original": patience,
+            "normalized": epochs,
+            "reason": "early-stopping patience cannot exceed the bounded training duration",
+        })
+
+    evidence = validate_decision(
+        normalized,
+        constraints=constraints,
+        dataset_ids=dataset_ids,
+    )
+    evidence["normalization"] = {
+        "status": "applied" if corrections else "not_needed",
+        "corrections": corrections,
+        "raw_proposal": raw,
+        "normalized_proposal": deepcopy(normalized),
+    }
+    return normalized, evidence

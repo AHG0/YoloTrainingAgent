@@ -182,6 +182,7 @@ class LLMAdapter:
         retry_prompt: str | None = None,
         max_attempts: int | None = None,
         validator: Callable[[Any], None] | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> tuple[Any, LLMInvocation]:
         """Call the LLM and parse JSON, retrying on parse / validation failure.
 
@@ -201,11 +202,22 @@ class LLMAdapter:
         last_text: str = ""
         started = time.perf_counter()
         for attempt in range(1, attempts + 1):
-            prompt = human_prompt if attempt == 1 else f"{human_prompt}\n\n{retry_prompt}"
+            if attempt == 1:
+                prompt = human_prompt
+            else:
+                # Tell the model what actually failed. Repeating only a generic
+                # "return JSON" instruction made small local models reproduce
+                # the same out-of-range value or truncated rationale verbatim.
+                prompt = (
+                    f"{human_prompt}\n\n{retry_prompt}\n"
+                    f"Previous failure: {_preview(str(last_error), 320)}\n"
+                    f"Previous output preview: {_preview(last_text, 320)}\n"
+                    "Keep every string concise and ensure the JSON object is closed."
+                )
             response = self._chat.invoke([
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=prompt),
-            ])
+            ], format=response_schema or "json")
             last_text = (response.content or "").strip()
             try:
                 payload = extract_json_block(last_text)
@@ -245,5 +257,5 @@ def build_training_planner_llm(registry: ModelRegistry | None = None) -> LLMAdap
     registry = registry or get_model_registry()
     return LLMAdapter(
         registry.resolve_llm("training_planner"),
-        policy=registry.policy("training_planner", {"json_retry_attempts": 2}),
+        policy=registry.policy("training_planner", {"json_retry_attempts": 3}),
     )

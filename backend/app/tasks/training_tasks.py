@@ -1,9 +1,63 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+from backend.app.core.config import settings
 from backend.app.services.trainer import trainer_runner, trainer_service
 from backend.app.tasks.celery_app import celery_app
+
+
+def execute_training_agent_task(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Plan and submit one Agent run in the persistent worker process."""
+    from backend.app.models.training_agent import TrainingAgentRequest
+    from backend.app.services.agents.event_stream import AgentEventBroker
+    from backend.app.services.agents.training_agent import run_training_agent
+    from backend.app.stores import training_agent_run_store
+
+    request = TrainingAgentRequest.model_validate(payload)
+    broker = AgentEventBroker()
+
+    def publish(event: str, data: dict[str, Any]) -> None:
+        try:
+            broker.publish(run_id, event, data)
+        except Exception:
+            # The canonical run remains in MySQL. Losing the optional live
+            # stream must not turn a valid planning/submission into a failure.
+            return
+
+    try:
+        run = run_training_agent(
+            request,
+            run_id=run_id,
+            on_event=publish,
+            submitter=lambda submit_request: trainer_service.submit_job(
+                submit_request,
+                queue_prevalidated=True,
+            ),
+        )
+        publish("result", run.model_dump(mode="json"))
+        return run.model_dump(mode="json")
+    except Exception as exc:
+        message = f"{exc.__class__.__name__}: {exc}"
+        run = training_agent_run_store.get(run_id)
+        if run is not None and run.status == "planning":
+            run.status = "failed"
+            run.error = message
+            training_agent_run_store.upsert(run)
+        publish("error", {"detail": message})
+        raise
+    finally:
+        publish("end", {"run_id": run_id})
+
+
+@celery_app.task(
+    bind=True,
+    name="gdsagent.run_training_agent_task",
+    queue=settings.agent_control_task_queue,
+)
+def run_training_agent_task(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return execute_training_agent_task(run_id, payload)
 
 
 def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> dict[str, Any]:
@@ -14,6 +68,53 @@ def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> d
     job = trainer_service.training_job_store.get(job_id)
     if job is None:
         raise ValueError(f"training_job not found: {job_id}")
+
+    # ``acks_late`` intentionally allows redelivery after worker loss.  A
+    # completed task must therefore be idempotent, while an interrupted task
+    # should continue from Ultralytics' last checkpoint instead of restarting
+    # the campaign and spending the budget twice.
+    if (
+        job.status == "succeeded"
+        and job.weights_path
+        and Path(job.weights_path).is_file()
+        and job.result_metrics
+    ):
+        return {
+            "job_id": job.job_id,
+            "status": job.status,
+            "artifact_uri": job.artifact_uri,
+            "weights_path": job.weights_path,
+            "metrics_path": job.metrics_path,
+            "progress": job.progress,
+            "result_metrics": job.result_metrics,
+            "elapsed_ms": job.elapsed_ms,
+            "error_message": None,
+        }
+
+    if job.status not in {"pending", "running"}:
+        raise RuntimeError(
+            f"training job {job_id} is {job.status}; an explicit resume must create a new task"
+        )
+    if (
+        celery_task_id
+        and job.celery_task_id
+        and celery_task_id != job.celery_task_id
+    ):
+        raise RuntimeError(
+            "stale Celery delivery rejected: "
+            f"job={job_id}, expected_task_id={job.celery_task_id}, "
+            f"received_task_id={celery_task_id}"
+        )
+
+    if job.status == "running" and not job.progress.get("resume_from"):
+        checkpoint = trainer_service._job_run_dir(job) / "weights" / "last.pt"
+        if checkpoint.is_file():
+            job.progress = {
+                **job.progress,
+                "stage": "resuming_after_worker_loss",
+                "resume_from": str(checkpoint.resolve()),
+            }
+            trainer_service.training_job_store.upsert(job)
 
     if celery_task_id:
         job.celery_task_id = celery_task_id
@@ -31,12 +132,14 @@ def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> d
         "artifact_uri": result.artifact_uri,
         "weights_path": result.weights_path,
         "metrics_path": result.metrics_path,
+        "progress": result.progress,
+        "result_metrics": result.result_metrics,
+        "elapsed_ms": result.elapsed_ms,
         "error_message": result.error_message or result.error,
-        "dry_run": result.dry_run,
     }
 
 
-@celery_app.task(bind=True, name="gdsagent.train_yolo_task", queue="trainer")
+@celery_app.task(bind=True, name="gdsagent.train_yolo_task", queue=settings.trainer_task_queue)
 def train_yolo_task(self, job_id: str) -> dict[str, Any]:
     result = execute_train_yolo_task(job_id, celery_task_id=self.request.id)
     try:
@@ -51,21 +154,78 @@ def train_yolo_task(self, job_id: str) -> dict[str, Any]:
     return result
 
 
-@celery_app.task(bind=True, name="gdsagent.advance_training_campaign_task", queue="trainer")
+@celery_app.task(
+    bind=True,
+    name="gdsagent.advance_training_campaign_task",
+    queue=settings.agent_control_task_queue,
+)
 def advance_training_campaign_task(self, job_id: str) -> dict[str, Any]:
-    from backend.app.services.agents.training_agent import advance_training_campaign
+    from backend.app.services.agents.training_agent import (
+        advance_training_campaign,
+        run_training_agent,
+    )
     from backend.app.stores import training_agent_run_store
 
     run = next(
-        (item for item in training_agent_run_store.latest(limit=500) if item.job_id == job_id),
+        (item for item in training_agent_run_store.list(lambda candidate: candidate.job_id == job_id)),
         None,
     )
     if run is None:
         raise self.retry(exc=RuntimeError(f"training agent run not yet visible for job {job_id}"), countdown=2, max_retries=5)
-    advanced = advance_training_campaign(run.run_id)
+    # The current task proves that a worker consuming the trainer queue is
+    # alive. A solo worker cannot answer Celery inspect while it is planning
+    # the next round, so probing it here causes a false queue-unavailable
+    # failure. Redis dispatch below remains the definitive availability check.
+    def launch_from_worker(request):
+        return run_training_agent(
+            request,
+            submitter=lambda submit_request: trainer_service.submit_job(
+                submit_request,
+                queue_prevalidated=True,
+            ),
+        )
+
+    advanced = advance_training_campaign(run.run_id, launcher=launch_from_worker)
+    if advanced.request.benchmark_id:
+        from backend.app.services.benchmarks import advance_benchmark_for_run
+
+        advance_benchmark_for_run(advanced, launcher=launch_from_worker)
     return {
         "run_id": advanced.run_id,
         "status": advanced.status,
         "experiment_id": advanced.experiment_id,
         "error": advanced.error,
+    }
+
+
+@celery_app.task(
+    bind=True,
+    name="gdsagent.evaluate_benchmark_release_task",
+    queue=settings.evaluation_task_queue,
+)
+def evaluate_benchmark_release_task(self, benchmark_id: str) -> dict[str, Any]:
+    """Run the post-selection blind holdout exactly outside the API process."""
+    from backend.app.services.benchmarks.benchmark_service import (
+        evaluate_benchmark_release,
+        fail_release_evaluation,
+    )
+
+    try:
+        benchmark = evaluate_benchmark_release(
+            benchmark_id,
+            task_id=str(getattr(self.request, "id", "") or "") or None,
+        )
+    except Exception as exc:
+        message = f"{exc.__class__.__name__}: {exc}"
+        fail_release_evaluation(
+            benchmark_id,
+            message,
+            task_id=str(getattr(self.request, "id", "") or "") or None,
+        )
+        raise
+    return {
+        "benchmark_id": benchmark.benchmark_id,
+        "status": benchmark.status,
+        "release_evaluation_status": benchmark.summary.get("release_evaluation_status"),
+        "release_evaluation": benchmark.summary.get("release_evaluation"),
     }

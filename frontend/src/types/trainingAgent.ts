@@ -4,7 +4,6 @@ export type TrainingAgentRequest = {
   objective: string;
   dataset_id?: string;
   mode: "plan" | "execute";
-  dry_run: boolean;
   use_llm_planner: boolean;
   constraints: {
     max_epochs: number;
@@ -14,12 +13,20 @@ export type TrainingAgentRequest = {
     seed: number;
   };
   holdout_dataset_id?: string;
+  development_dataset_id?: string;
+  release_holdout_dataset_id?: string;
+  evaluation_protocol?: "auto" | "legacy_locked_holdout" | "separated_v2";
   baseline_experiment_id?: string;
   experiment_budget?: {
     max_rounds: number;
     max_total_epochs: number;
+    max_gpu_hours: number;
+    max_failed_rounds: number;
+    no_improvement_patience: number;
+    prune_regression_margin: number;
     min_improvement: number;
     primary_metric: "map50" | "map50_95" | "precision" | "recall" | "f1" | "fitness";
+    search_strategy: "llm_guided" | "optuna_tpe" | "hybrid";
   };
 };
 
@@ -41,7 +48,7 @@ export type TrainingDecisionSpace = {
 
 export type TrainingAgentRun = {
   run_id: string;
-  status: "planned" | "submitted" | "completed" | "failed";
+  status: "planning" | "planned" | "submitted" | "completed" | "failed";
   request: TrainingAgentRequest;
   job_id?: string;
   experiment_id?: string;
@@ -63,6 +70,9 @@ export type TrainingAgentRun = {
       validation?: string;
       fallback?: string;
       error?: string;
+      protocol?: string;
+      recovery_kind?: string;
+      [key: string]: unknown;
     };
     dataset: { dataset_id: string; score: number; reasons: string[]; rejected_candidates: string[] };
     hyper_params: Record<string, unknown>;
@@ -78,6 +88,7 @@ export type TrainingAgentRun = {
     next_actions: string[];
     ready_for_review: boolean;
   };
+  planning_task_id?: string;
   tool_calls: Array<{
     tool: string;
     arguments: Record<string, unknown>;
@@ -120,6 +131,115 @@ export type TrainingExperiment = {
     holdout_evaluation_status?: string;
     next_run_id?: string;
     campaign_stop_reason?: string;
+    [key: string]: unknown;
+  };
+  created_at: string;
+  updated_at: string;
+};
+
+export type BenchmarkStrategy = "agent" | "fixed" | "optuna_tpe";
+
+export type TrainingBenchmark = {
+  benchmark_id: string;
+  status: "planned" | "running" | "completed" | "failed" | "budget_exhausted";
+  request: {
+    task: string;
+    dataset_id: string;
+    development_dataset_id: string;
+    release_holdout_dataset_id: string;
+    primary_metric: string;
+    strategies: BenchmarkStrategy[];
+    seeds: number[];
+    epochs_per_trial: number;
+    max_batch: number;
+    max_gpu_hours: number;
+    minimum_evidence_seeds?: number;
+    confidence_level?: 0.95;
+    require_paired_evidence_for_release?: boolean;
+    max_release_generalization_gap?: number;
+    minimum_release_recall?: number;
+  };
+  trials: Array<{
+    trial_id: string;
+    strategy: BenchmarkStrategy;
+    seed: number;
+    status: string;
+    run_id?: string;
+    experiment_id?: string;
+    job_id?: string;
+    hyper_params?: Record<string, unknown>;
+    metric?: number;
+    elapsed_ms: number;
+    error?: string;
+  }>;
+  summary: {
+    primary_metric?: string;
+    by_strategy?: Partial<Record<BenchmarkStrategy, {
+      trials: number;
+      completed_trials?: number;
+      pending_trials?: number;
+      succeeded: number;
+      failed: number;
+      pruned: number;
+      success_rate: number;
+      mean?: number | null;
+      std?: number | null;
+      confidence_interval_95?: { sample_size: number; lower?: number | null; upper?: number | null; margin?: number | null };
+      best?: number | null;
+      gpu_hours: number;
+      mean_gpu_hours_per_observed_trial?: number | null;
+      metric_per_gpu_hour?: number | null;
+      failure_reasons?: Record<string, number>;
+    }>>;
+    agent_lift_vs_fixed?: number | null;
+    agent_lift_vs_optuna?: number | null;
+    paired_comparisons?: Partial<Record<Exclude<BenchmarkStrategy, "agent">, {
+      opponent: string;
+      paired_seeds: number[];
+      paired_count: number;
+      mean_delta?: number | null;
+      confidence_interval_95?: { sample_size: number; lower?: number | null; upper?: number | null; margin?: number | null };
+      conclusion?: "agent_superior" | "agent_inferior" | "inconclusive";
+      wins: number;
+      ties: number;
+      losses: number;
+      cohens_dz?: number | null;
+      hedges_gz?: number | null;
+      sign_test_p_value?: number | null;
+      sign_test_p_value_adjusted?: number | null;
+      robust_sensitivity_conclusion?: "agent_superior" | "agent_inferior" | "inconclusive";
+      mean_gpu_hour_delta?: number | null;
+      efficiency_lift?: number | null;
+    }>>;
+    release_candidate_experiment_id?: string | null;
+    release_holdout_used_for_tuning?: boolean;
+    release_gate_eligible?: boolean;
+    release_evaluation_status?: "not_started" | "pending" | "queued" | "running" | "succeeded" | "rejected" | "failed";
+    release_evaluation_task_id?: string;
+    release_evaluation_error?: string | null;
+    release_evaluation?: {
+      decision: "allow" | "reject";
+      candidate_experiment_id: string;
+      job_id: string;
+      holdout_dataset_id: string;
+      development_metric: number;
+      release_metrics: Record<string, number>;
+      generalization_gap: number;
+      gates: Record<string, boolean>;
+      thresholds: Record<string, number>;
+    };
+    statistical_evidence?: {
+      status: "incomplete" | "agent_only" | "decision_ready" | "insufficient_paired_seeds";
+      confidence_level: number;
+      minimum_paired_seeds: number;
+      paired_evidence_sufficient: boolean;
+      all_trials_terminal: boolean;
+      release_gate_eligible: boolean;
+      limitations: string[];
+      effect_size?: string;
+      robust_sensitivity_test?: string;
+      multiplicity_correction?: string;
+    };
     [key: string]: unknown;
   };
   created_at: string;

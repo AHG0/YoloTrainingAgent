@@ -9,6 +9,8 @@ export type DatasetVersion = {
   task: string;
   source_type: "autolabel_snapshot" | "external_yolo";
   purpose: "training" | "mixed" | "holdout";
+  evaluation_role: "none" | "development" | "release";
+  blind: boolean;
   source_uri: string | null;
   data_yaml_path: string | null;
   parent_dataset_id: string | null;
@@ -54,7 +56,6 @@ export type TrainingJob = {
   model_name: string;
   hyper_params: TrainingHyperParams;
   status: TrainingJobStatus;
-  dry_run: boolean;
   celery_task_id: string | null;
   execution_backend: "celery" | "local_thread" | null;
   started_at: string | null;
@@ -65,6 +66,7 @@ export type TrainingJob = {
   artifact_uri: string | null;
   metrics_path: string | null;
   progress: Record<string, unknown>;
+  effective_train_args?: Record<string, unknown>;
   log_tail?: string[];
   result_metrics: Record<string, number>;
   error: string | null;
@@ -76,9 +78,9 @@ export type TrainingJob = {
 
 export type TrainerRuntime = {
   ultralytics_installed: boolean;
+  gpu_required: boolean;
   cuda_available: boolean;
   cuda_device_count: number;
-  default_dry_run: boolean;
   recommended_device: string;
   cuda_device_name?: string;
   cuda_total_memory_gb?: number;

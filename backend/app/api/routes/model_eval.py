@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from backend.app.core.time import now_iso
 from backend.app.models.model_eval import (
     ErrorCase,
     EvalMetric,
@@ -26,6 +27,12 @@ router = APIRouter(prefix="/model-eval", tags=["model-eval"])
 
 @router.post("/versions", response_model=ModelVersion)
 def upsert_version(payload: ModelVersion) -> ModelVersion:
+    existing = model_version_store.get(payload.version_id)
+    if payload.stage == "production" and (existing is None or existing.stage != "production"):
+        raise HTTPException(
+            status_code=400,
+            detail="production stage is controlled by an allowed model-eval report",
+        )
     return model_version_store.upsert(payload)
 
 
@@ -123,6 +130,13 @@ def create_eval_run(request: ModelEvalRunRequest) -> ModelEvalReport:
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"model evaluation runtime is incomplete: {exc}; start FastAPI with the project virtual environment",
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         detail = str(exc)
         raise HTTPException(status_code=404 if "not found" in detail else 400, detail=detail) from exc
@@ -134,6 +148,54 @@ def get_report(report_id: str) -> ModelEvalReport:
     if report is None:
         raise HTTPException(status_code=404, detail="eval report not found")
     return report
+
+
+@router.get("/reports", response_model=list[ModelEvalReport])
+def list_reports(limit: int = 20) -> list[ModelEvalReport]:
+    bounded = max(1, min(limit, 200))
+    return sorted(
+        model_eval_report_store.list(),
+        key=lambda item: item.created_at,
+        reverse=True,
+    )[:bounded]
+
+
+@router.post("/reports/{report_id}/apply", response_model=ModelVersion)
+def apply_allowed_report(report_id: str) -> ModelVersion:
+    """Perform the only supported transition from staging to production."""
+    report = model_eval_report_store.get(report_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="eval report not found")
+    if report.deployment_decision != "allow":
+        raise HTTPException(
+            status_code=400,
+            detail=f"release gate did not allow this candidate: {report.deployment_decision or 'unknown'}",
+        )
+    candidate = model_version_store.get(report.candidate_version_id)
+    if candidate is None:
+        raise HTTPException(status_code=404, detail="candidate model version not found")
+    if candidate.stage not in {"staging", "production"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"candidate must be registered in staging before release; got {candidate.stage}",
+        )
+
+    archived: list[str] = []
+    for item in model_version_store.by_task(candidate.task):
+        if item.version_id != candidate.version_id and item.stage == "production":
+            item.stage = "archived"
+            model_version_store.upsert(item)
+            archived.append(item.version_id)
+    candidate.stage = "production"
+    model_version_store.upsert(candidate)
+    report.audit = {
+        **report.audit,
+        "release_applied_at": now_iso(),
+        "released_version_id": candidate.version_id,
+        "archived_production_version_ids": archived,
+    }
+    model_eval_report_store.upsert(report)
+    return candidate
 
 
 @router.post("/reports", response_model=ModelEvalReport)

@@ -3,6 +3,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from backend.app.services.agents.external_autolabel_tool import (
     ExternalAutolabelRequest,
     ExternalAutolabelToolConfig,
@@ -164,3 +166,24 @@ def test_run_external_autolabel_prefers_configured_python_on_path(tmp_path: Path
 
     env_path = calls[0]["env"]["PATH"]
     assert env_path.split(";")[0] == str(python_dir)
+
+
+def test_external_autolabel_rejects_run_root_outside_managed_runs(tmp_path: Path) -> None:
+    root = _make_tool_root(tmp_path)
+    raw_images = tmp_path / "raw_images"
+    raw_images.mkdir()
+    config = ExternalAutolabelToolConfig(
+        project_root=root,
+        config_path=root / "configs" / "autolabel.yaml",
+        batch_script=root / "scripts" / "run_batch.ps1",
+        default_raw_images=raw_images,
+    )
+
+    with pytest.raises(ValueError, match="run_root must stay under"):
+        build_external_autolabel_command(
+            ExternalAutolabelRequest(
+                batch_name="escape",
+                run_root=str(tmp_path / "outside"),
+            ),
+            config=config,
+        )

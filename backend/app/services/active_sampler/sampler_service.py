@@ -21,7 +21,6 @@ from backend.app.services.active_sampler.scoring import (
 )
 from backend.app.stores import active_sampler_run_store, review_store
 
-
 SAMPLER_VERSION = "active_sampler_v1"
 
 

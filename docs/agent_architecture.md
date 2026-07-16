@@ -4,15 +4,19 @@
 
 ## 1. 产品边界
 
-前端保留四个主页面：
+前端按业务职责拆分为六个可独立寻址页面：
 
 
-| 页面   | 责任                                           |
-| ---- | -------------------------------------------- |
-| 总览   | 展示服务健康度、训练任务、实验成功率、Holdout 评估与模型资产状态         |
-| 运行中心 | 配置并启动 Training Agent，实时查看决策、工具调用、Epoch 进度与日志 |
-| 训练任务 | 查看底层 Celery 训练任务、权重、日志与断点恢复状态                |
-| 模型资产 | 查看模型版本、评估报告和可发布权重                            |
+| 导航分组 | 页面 | 单一责任 |
+| --- | --- | --- |
+| 运营中心 | 系统总览 | 汇总服务健康、训练运营指标与待处理风险，不承载具体任务操作 |
+| 自主实验 | 运行中心 | 配置并启动一次 Training Agent，实时查看决策、工具调用、Epoch 与日志 |
+| 自主实验 | 实验记录 | 回放历史 Run、指标、权重、结果分析与完整审计证据 |
+| 自主实验 | 对照验证 | 设计配对 Benchmark、查看统计证据并触发隔离发布盲测 |
+| 训练与交付 | 训练任务 | 管理底层 Celery 任务、断点恢复、日志与训练产物注册 |
+| 训练与交付 | 评估与发布 | 管理模型版本、锁定 Holdout 对比、错误样本与发布门禁 |
+
+导航元数据、页面标题和路由键统一定义在 `frontend/src/navigation.ts`，侧栏与路由不再各自维护一份菜单。旧 `#/training-agent` 地址会被规范化为 `#/agent-run`。
 
 
 后端仍提供数据集、自动标注、模型评估、主动采样、告警分析和审计 API，但这些能力不再通过一个自动化 Pipeline Orchestrator 串联。
@@ -28,7 +32,7 @@ FastAPI :8000
         |
         +--> Ollama :11434            LLM Tool Calling
         |
-        +--> JSON stores              运行、实验、任务与模型元数据
+        +--> MySQL                    核心事实、审计事件与 Tool Call
         |
         +--> Redis :6379              Celery Broker / Result Backend
                     |
@@ -73,13 +77,19 @@ FastAPI :8000
 | Trainer        | `backend/app/services/trainer/`                          | 数据导出解析、CUDA 训练、Epoch 进度、checkpoint 恢复 |
 | Evaluator      | `backend/app/services/model_eval/`                       | 锁定 Holdout 导出、YOLO 验证、分类别证据           |
 | Celery task    | `backend/app/tasks/`                                     | 持久训练任务和训练后 Campaign 推进任务              |
-| Stores         | `backend/app/stores/`                                    | 一条记录一份 JSON，使用临时文件替换保证单次写入原子性         |
+| Stores         | `backend/app/stores/`、`backend/app/db/`                   | MySQL/SQLAlchemy 核心事实、归一化 Tool Call 与不可变审计事件；JSON 仅作辅助与迁移兼容 |
 
 
-当前 Celery `trainer` 队列注册两个核心任务：
+当前 Celery `trainer` 队列注册四个核心任务：
 
 - `gdsagent.train_yolo_task`
+- `gdsagent.run_training_agent_task`
 - `gdsagent.advance_training_campaign_task`
+- `gdsagent.evaluate_benchmark_release_task`
+
+运行中心不会在 FastAPI 守护线程中执行 Agent。API 先持久化 `planning` Run 并提交 Celery；worker 执行 LLM/Tool Calling，Redis 以按 Run 分区的追加事件列表承载 SSE，MySQL 保存最终事实。客户端断开只会停止订阅，不会取消规划。
+
+数据库结构由 `backend/db/migrations/` 中的 Alembic 版本管理。生产环境应设置 `DATABASE_AUTO_CREATE_SCHEMA=false`，在 API/worker 启动前执行 `python -m alembic upgrade head`；开发环境才允许自动初始化空库。
 
 ## 5. 状态机
 

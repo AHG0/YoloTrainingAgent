@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import csv
 import json
-import subprocess
 import os
+import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from pydantic import BaseModel, Field
 
 from backend.app.core.config import settings
+from backend.app.core.time import now_compact, timestamp_iso
 from backend.app.models.autolabel import BatchRun, BatchSampleSummary
 from backend.app.stores import batch_run_store
 
 
 def _now_compact() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return now_compact()
 
 
 def _tail(text: str, limit: int = 4000) -> str:
@@ -67,18 +67,21 @@ class ExternalAutolabelToolConfig:
 
 
 class ExternalAutolabelRequest(BaseModel):
-    batch_name: str | None = None
+    batch_name: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$",
+    )
     run_root: str | None = None
     raw_images: str | None = None
     raw_videos: str | None = None
     video_frame_stride: int | None = Field(default=None, ge=1)
-    video_max_frames: int | None = Field(default=None, ge=1)
-    batch_size: int | None = Field(default=None, ge=1)
-    workers: int | None = Field(default=None, ge=1)
+    video_max_frames: int | None = Field(default=None, ge=1, le=1_000_000)
+    batch_size: int | None = Field(default=None, ge=1, le=4096)
+    workers: int | None = Field(default=None, ge=1, le=32)
     dry_run_models: bool = False
     no_classify: bool = False
     update_export_status: bool = True
-    timeout_seconds: int | None = Field(default=None, ge=1)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=86_400)
 
 
 class ExternalAutolabelResult(BaseModel):
@@ -152,7 +155,7 @@ def _build_external_batch_run(
         for idx, row in enumerate(rows[:200])
     ]
 
-    started_at = datetime.fromtimestamp(run_root.stat().st_mtime, timezone.utc).isoformat() if run_root.exists() else _now_compact()
+    started_at = timestamp_iso(run_root.stat().st_mtime) if run_root.exists() else _now_compact()
     return BatchRun(
         batch_id=batch_name,
         pipeline_id="external_autolabel_tool",
@@ -247,7 +250,7 @@ def build_external_autolabel_command(
         batch_name,
     ]
     if request.run_root:
-        command += ["-RunRoot", request.run_root]
+        command += ["-RunRoot", str(_expected_run_root(request, cfg.project_root, batch_name))]
     if raw_images is not None:
         command += ["-RawImages", str(raw_images)]
     if raw_videos is not None:
@@ -274,10 +277,17 @@ def _expected_run_root(
     project_root: Path,
     batch_name: str,
 ) -> Path:
+    allowed_root = (project_root / "data" / "runs").resolve()
     if request.run_root:
         run_root = Path(request.run_root)
-        return run_root if run_root.is_absolute() else project_root / run_root
-    return project_root / "data" / "runs" / batch_name
+        resolved = (run_root if run_root.is_absolute() else project_root / run_root).resolve()
+    else:
+        resolved = (allowed_root / batch_name).resolve()
+    try:
+        resolved.relative_to(allowed_root)
+    except ValueError as exc:
+        raise ValueError(f"run_root must stay under {allowed_root}") from exc
+    return resolved
 
 
 def run_external_autolabel(

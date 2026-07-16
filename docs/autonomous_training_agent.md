@@ -4,29 +4,40 @@ Training Agent 使用 Ollama 原生 Tool Calling。LLM 负责在候选数据与�
 
 ## 1. 计划与执行
 
-Agent 在完成计划前必须调用三个发现工具：
+Agent 在完成计划前必须调用四个发现工具：
 
 1. `list_dataset_versions`：只返回任务匹配且可训练的数据版本；
 2. `inspect_training_runtime`：返回 Ultralytics、CUDA 和训练队列容量；
-3. `list_training_history`：返回同任务、同数据血缘的可比较历史实验。
+3. `list_training_history`：只把同任务、同数据血缘、同评估协议和同开发集的实验作为可比较决策证据。
+4. `inspect_dataset_quality`：抽样检查 YOLO 标注，给出缺失/空标签、非法行、类别失衡和小目标占比；存在阻断问题时不能进入训练。
 
 之后根据运行模式调用：
 
 - `mode=plan`：调用 `finalize_training_plan`，只保存计划；
 - `mode=execute`：调用 `submit_yolo_training`，预占预算并提交持久训练任务。
 
-LLM 可以一次返回数据集、权重、Epoch、Batch、图像尺寸、学习率、Patience、Device 和 Seed 的完整配置，不要求每轮只改一个参数组。完整配置仍必须通过后端决策空间校验。
+LLM 可以一次返回数据集、权重、Epoch、Batch、图像尺寸、学习率、Patience、优化器、权重衰减、预热轮数、冻结层数和增强策略等完整配置，不要求每轮只改一个参数组。所有字段都来自版本化决策空间；未知字段、越界值和不满足关联规则的组合会在提交训练前被拒绝。
+
+历史记忆会把相同配置（忽略训练 Seed 和设备放置）聚合为多种子均值、标准差、置信惩罚、平均 GPU 小时和单位 GPU 小时指标。LLM 先生成完整参数，后端证据重排器再执行以下策略：
+
+- 同预算首轮或 Benchmark：优先选择置信调整后主指标最高的可行历史配置；
+- 目标明确要求成本/效率：改按单位 GPU 小时指标排序；
+- 新评估协议冷启动且没有可比证据：阻止无证据的学习率上边界冒险；
+- 已指定 baseline 的后续轮次：保留 LLM 的假设探索，不强制复用历史最优配置。
+
+`rank_training_candidate` 会同时保存 LLM 原始参数、最终参数、变化字段和支撑实验 ID，保证“自主生成 + 策略重排”的责任边界可审计。
 
 ## 2. 执行前约束
 
 执行模式必须满足：
 
 - 训练 DatasetVersion 存在、任务匹配、非空且不是 Holdout；
-- 使用独立的 `purpose=holdout`、`is_holdout_locked=true` 数据版本；
+- 数据质量检查没有发现非法标注或零有效框等阻断问题；
+- 开发验证与发布测试遵守 `separated_v2` 隔离协议，发布集必须锁定且盲化；
 - 权重在批准列表内；
 - 参数满足类型、上下界、倍数和字段关联规则；
 - 本轮 Epoch 不超过用户上限和 Campaign 剩余总 Epoch；
-- Redis 与消费 `trainer` 队列的 Celery worker 可用；
+- Redis、`agent.control` 控制队列以及消费 `trainer.gpu`、`evaluation.gpu` 的 GPU Worker 可用；
 - 需要真实训练时 CUDA 可用。
 
 任何约束失败都会在训练产生副作用前拒绝请求。
@@ -42,7 +53,7 @@ LLM 可以一次返回数据集、权重、Epoch、Batch、图像尺寸、学习
 - 训练指标、Holdout 指标、指标差异和 keep/reject/stop 决策；
 - Tool Calling 参数、完整返回结果、错误与停止原因。
 
-只有 `evidence.metric_source=locked_holdout` 的成功实验可以成为后续基线。旧训练验证集指标不能混入基线比较。
+旧协议只允许 `evidence.metric_source=locked_holdout` 的成功实验成为旧协议基线；`separated_v2` 只允许指定开发验证集上的 `development_validation` 指标成为调优基线。发布 Holdout 指标和其他协议的旧指标都不能混入当前参数决策。
 
 ## 4. 锁定 Holdout 评估
 
@@ -72,7 +83,7 @@ Campaign 推进具有幂等保护。重复 Celery 消息会复用已有下一轮
 
 ## 6. LLM 失败策略
 
-- 规划模型不可用、输出非法或没有完成 Tool Calling 时，记录失败原因并保留经过后端校验的确定性计划；
+- 规划模型未调用工具时，协议层会在同一 Run 内做有限次数的结构化纠正；仍无法形成合法工具调用时立即失败并停止，不会提交未经验证的训练；
 - 训练结果审查器未调用工具时，先发送协议纠正并重试；连续失败后改用确定性指标分析；
 - 审查失败不会把已经成功的真实训练任务改成失败；
 - 训练、Holdout 评估或下一轮提交失败会立即停止 Campaign。
@@ -86,12 +97,27 @@ POST /api/training-agent/runs
 POST /api/training-agent/runs/stream
 GET  /api/training-agent/runs
 GET  /api/training-agent/runs/{run_id}
+GET  /api/training-agent/runs/{run_id}/events?cursor={cursor}
 GET  /api/training-agent/experiments
 GET  /api/training-agent/experiments/{experiment_id}
 GET  /api/training-agent/experiments/best
 ```
 
-## 8. 请求示例
+Run 先写入事实库再进入 `agent.control` 队列。流式界面只订阅 Redis 事件日志，每条事件都有递增游标；网络中断后从最后游标补读，API 或浏览器重启不会让后台训练丢失所有权。
+
+## 8. 量化证据
+
+公平 Benchmark 对自主方案、固定方案和自动调优方案使用相同数据、相同随机种子、相同单次 Epoch 上限和总 GPU 小时预算。系统记录：
+
+- 每个策略的有效次数、失败率、平均指标、95% 置信区间和 GPU 小时；
+- 配对随机种子的平均差值、胜/平/负、校正后效果大小和单位 GPU 小时效果；
+- 精确符号检验以及多重比较校正后的稳健性结论；
+- Tool Call 成功/失败/跳过次数与逐工具可靠性；
+- 发布候选在独立盲测集上的泛化差距和 Recall 门槛。
+
+默认至少需要 5 个有效配对种子。低于门槛、对照未完成或校正后不显著时，系统只标记“证据不足”，发布按钮保持禁用。统计代码只能总结真实 Trial；它不会生成或补齐训练结果。
+
+## 9. 请求示例
 
 计划模式不启动训练：
 
@@ -100,7 +126,6 @@ GET  /api/training-agent/experiments/best
   "task": "water_leak",
   "objective": "在锁定 Holdout 上提升 mAP50-95，同时控制训练成本",
   "mode": "plan",
-  "dry_run": false,
   "use_llm_planner": true,
   "constraints": {
     "max_epochs": 60,

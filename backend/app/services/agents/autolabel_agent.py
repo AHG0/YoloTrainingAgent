@@ -27,6 +27,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
+from backend.app.core.config import PROJECT_ROOT
 from backend.app.core.model_registry import get_model_registry
 from backend.app.models.autolabel import (
     AutoLabelSample,
@@ -54,7 +55,6 @@ from backend.app.stores import (
     batch_run_store,
     review_store,
 )
-
 
 _REGISTRY = get_model_registry()
 _AUTOLABEL_POLICY = _REGISTRY.policy(
@@ -369,6 +369,8 @@ def labelstudio_export(state: AutolabelState) -> AutolabelState:
     顶层是 list，每个元素 {data: {image, sample_id}, predictions: [{result: [rectanglelabels...]}]}.
     """
     export_root = Path(_AUTOLABEL_POLICY.get("labelstudio_export_root", "data/agent_shared/exports/labelstudio"))
+    if not export_root.is_absolute():
+        export_root = PROJECT_ROOT / export_root
     export_root.mkdir(parents=True, exist_ok=True)
     target = export_root / f"{state['batch_id']}.json"
     tasks: list[dict[str, Any]] = []

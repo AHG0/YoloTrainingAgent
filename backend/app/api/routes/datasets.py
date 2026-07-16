@@ -8,13 +8,15 @@ POST /api/datasets/{id}/export-yolo 导出成 Ultralytics YOLO 目录
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import yaml
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.app.core.config import settings
-from backend.app.models.dataset import DatasetVersion
+from backend.app.core.config import PROJECT_ROOT, settings
+from backend.app.models.dataset import DatasetLeakageReport, DatasetSplit, DatasetVersion
 from backend.app.services.datasets import (
     ExternalYoloDatasetRequest,
     SnapshotRequest,
@@ -22,6 +24,7 @@ from backend.app.services.datasets import (
     register_external_yolo_dataset,
     snapshot_dataset,
 )
+from backend.app.services.datasets.leakage import check_dataset_leakage
 from backend.app.stores import dataset_version_store
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
@@ -51,6 +54,15 @@ class ExternalYoloPayload(BaseModel):
     notes: str = "registered external YOLO dataset"
     purpose: str = "training"
     is_holdout_locked: bool = False
+    evaluation_role: str = "none"
+    blind: bool = False
+
+
+class LeakageCheckPayload(BaseModel):
+    training_dataset_id: str
+    evaluation_dataset_id: str
+    content_hash: bool = True
+    force: bool = False
 
 
 @router.post("/snapshot", response_model=DatasetVersion)
@@ -75,7 +87,7 @@ def snapshot(payload: SnapshotPayload) -> DatasetVersion:
 @router.post("/external-yolo", response_model=DatasetVersion)
 def register_external_yolo(payload: ExternalYoloPayload) -> DatasetVersion:
     try:
-        return register_external_yolo_dataset(
+        dataset = register_external_yolo_dataset(
             ExternalYoloDatasetRequest(
                 dataset_id=payload.dataset_id,
                 task=payload.task,
@@ -85,8 +97,11 @@ def register_external_yolo(payload: ExternalYoloPayload) -> DatasetVersion:
                 notes=payload.notes,
                 purpose=payload.purpose,
                 is_holdout_locked=payload.is_holdout_locked,
+                evaluation_role=payload.evaluation_role,
+                blind=payload.blind,
             )
         )
+        return _public_dataset(dataset)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -96,7 +111,7 @@ def list_datasets(task: str | None = None) -> list[DatasetVersion]:
     items = dataset_version_store.list()
     if task:
         items = [it for it in items if it.task == task]
-    return sorted(items, key=lambda v: v.created_at, reverse=True)
+    return [_public_dataset(item) for item in sorted(items, key=lambda v: v.created_at, reverse=True)]
 
 
 @router.get("/{dataset_id}", response_model=DatasetVersion)
@@ -104,14 +119,51 @@ def get_dataset(dataset_id: str) -> DatasetVersion:
     dv = dataset_version_store.get(dataset_id)
     if dv is None:
         raise HTTPException(status_code=404, detail=f"dataset not found: {dataset_id}")
-    return dv
+    return _public_dataset(dv)
+
+
+@router.post("/leakage-check", response_model=DatasetLeakageReport)
+def leakage_check(payload: LeakageCheckPayload) -> DatasetLeakageReport:
+    training = dataset_version_store.get(payload.training_dataset_id)
+    evaluation = dataset_version_store.get(payload.evaluation_dataset_id)
+    if training is None or evaluation is None:
+        raise HTTPException(status_code=404, detail="training or evaluation dataset not found")
+    if training.task != evaluation.task:
+        raise HTTPException(status_code=400, detail="datasets must belong to the same task")
+    try:
+        return check_dataset_leakage(
+            training, evaluation, content_hash=payload.content_hash, force=payload.force
+        )
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=400, detail=f"leakage check failed: {exc}") from exc
+
+
+def _public_dataset(dataset: DatasetVersion) -> DatasetVersion:
+    if not dataset.blind:
+        return dataset
+    return dataset.model_copy(update={
+        "source_uri": None,
+        "data_yaml_path": None,
+        "split": DatasetSplit(),
+        "notes": "Blind release holdout; sample paths and identifiers are hidden.",
+    })
 
 
 def _export_response(dataset_id: str, payload: ExportPayload | None = None) -> dict[str, Any]:
     try:
+        export_root = payload.export_root if payload else None
+        if export_root:
+            requested = Path(export_root).resolve()
+            managed_root = (PROJECT_ROOT / "data" / "agent_shared" / "dataset_exports").resolve()
+            try:
+                requested.relative_to(managed_root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"export_root must stay under the managed dataset export root: {managed_root}"
+                ) from exc
         result = export_dataset(
             dataset_id,
-            export_root=(payload.export_root if payload else None),
+            export_root=export_root,
         )
     except ValueError as exc:
         detail = str(exc)

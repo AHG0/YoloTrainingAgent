@@ -32,13 +32,18 @@ llms:
     ollama_qwen3_8b_training:
       provider: ollama
       model_name: ${TRAINING_AGENT_LLM_MODEL:-qwen3:4b}
+      # qwen3:4b does not emit native tool_calls reliably in the measured
+      # benchmark. Mandatory read-only discovery is scheduler-controlled, then
+      # one schema-constrained JSON decision avoids a wasted native-tool turn.
+      tool_call_mode: json_contract
       credential_ref: ollama_local
-      temperature: 0.1
-      max_tokens: 800
+      temperature: 0.0
+      # qwen3:4b 可能先生成简短决策再发出 tool_call；过小上限会在调用前截断。
+      max_tokens: 1536
       request_timeout_seconds: 90
-      keep_alive: 10m
+      # 规划阶段允许 Ollama 自动使用 GPU；每次调用后立即释放显存，避免与 YOLO 训练争抢。
+      keep_alive: 0s
       reasoning: false
-      num_gpu: 0
       num_ctx: 4096
     qwen397b_openai_compatible:
       provider: openai_compatible

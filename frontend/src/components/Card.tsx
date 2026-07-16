@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 
 type Props = {
   title?: ReactNode;
@@ -11,15 +11,21 @@ type Props = {
 
 export function Card({ title, subtitle, icon, actions, flush, children }: Props) {
   const showHeader = Boolean(title || subtitle || icon || actions);
+  const titleId = useId();
+  const Root = title || subtitle ? "section" : "div";
   return (
-    <section className="card">
+    <Root className="card" aria-labelledby={title || subtitle ? titleId : undefined}>
       {showHeader && (
         <header className="card__header">
           <div className="card__title">
             {icon}
             <div className="card__title-text">
-              {title && <strong>{title}</strong>}
-              {subtitle && <span>{subtitle}</span>}
+              {title && (
+                <h2 id={titleId} className="card__heading">
+                  {title}
+                </h2>
+              )}
+              {subtitle && <span id={title ? undefined : titleId}>{subtitle}</span>}
             </div>
           </div>
           {actions && <div className="card__actions">{actions}</div>}
@@ -28,6 +34,6 @@ export function Card({ title, subtitle, icon, actions, flush, children }: Props)
       <div className={`card__body ${flush ? "card__body--flush" : ""}`.trim()}>
         {children}
       </div>
-    </section>
+    </Root>
   );
 }

@@ -26,6 +26,10 @@ def _metric_delta(candidate: float | None, base: float | None) -> float:
 
 
 def _to_metric(eval_id: str, version_id: str, dataset_id: str, result: YoloEvalResult) -> EvalMetric:
+    f1 = None
+    if result.precision is not None and result.recall is not None:
+        denominator = float(result.precision) + float(result.recall)
+        f1 = 2 * float(result.precision) * float(result.recall) / denominator if denominator else 0.0
     return EvalMetric(
         eval_id=eval_id,
         version_id=version_id,
@@ -34,6 +38,7 @@ def _to_metric(eval_id: str, version_id: str, dataset_id: str, result: YoloEvalR
         map50_95=result.map50_95,
         precision=result.precision,
         recall=result.recall,
+        f1=f1,
         extra={"per_class": result.per_class, "raw": result.raw},
     )
 

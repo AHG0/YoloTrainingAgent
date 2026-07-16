@@ -5,7 +5,7 @@ import type {
   TrainingHyperParams,
   TrainingJob,
 } from "../types";
-import { request } from "./base";
+import { API_BASE_URL, request } from "./base";
 
 export type SnapshotPayload = {
   task?: string;
@@ -37,7 +37,6 @@ export type SubmitJobPayload = {
   task?: string;
   model_name?: string;
   hyper_params?: TrainingHyperParams | null;
-  dry_run?: boolean;
   notes?: string;
 };
 
@@ -64,6 +63,8 @@ export const trainerApi = {
     request<{ job_id: string; lines: string[] }>(
       `/api/trainer/jobs/${jobId}/logs?max_lines=${maxLines}`,
     ),
+  artifactUrl: (jobId: string, kind: "weights" | "metrics" | "log") =>
+    `${API_BASE_URL}/api/trainer/jobs/${encodeURIComponent(jobId)}/artifacts/${kind}`,
   submitJob: (payload: SubmitJobPayload) =>
     request<TrainingJob>(`/api/trainer/jobs`, { method: "POST", json: payload }),
   resumeJob: (jobId: string) =>

@@ -23,6 +23,7 @@ from typing import Iterable
 
 import yaml  # type: ignore[import-not-found]
 
+from backend.app.core.config import PROJECT_ROOT
 from backend.app.models.autolabel import AutoLabelSample
 from backend.app.models.dataset import DatasetVersion
 
@@ -105,7 +106,7 @@ def export_dataset_to_yolo(
 
     holdout 不导出（评估时单独走，避免训练污染）。
     """
-    project_root = project_root or Path.cwd()
+    project_root = project_root or PROJECT_ROOT
     sample_map = {s.sample_id: s for s in samples}
 
     out_root = export_root / dataset_version.dataset_id

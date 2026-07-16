@@ -6,14 +6,15 @@ the project to a database or tracing vendor.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.app.core.time import now_iso
+
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_iso()
 
 
 AgentRunStatus = Literal["pending", "running", "succeeded", "failed", "canceled"]

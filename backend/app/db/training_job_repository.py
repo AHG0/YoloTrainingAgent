@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from sqlalchemy import Boolean, Integer, String, Text, create_engine, select
+from sqlalchemy import Integer, String, Text, create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -28,7 +28,6 @@ class TrainingJobRow(Base):
     model_name: Mapped[str] = mapped_column(String(128), default="yolov8n_custom")
     hyper_params: Mapped[dict] = mapped_column(_json_type(), default=dict)
     status: Mapped[str] = mapped_column(String(32), index=True, default="pending")
-    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
     celery_task_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     execution_backend: Mapped[str | None] = mapped_column(String(32), nullable=True)
     started_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -39,6 +38,7 @@ class TrainingJobRow(Base):
     artifact_uri: Mapped[str | None] = mapped_column(Text, nullable=True)
     metrics_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     progress: Mapped[dict] = mapped_column(_json_type(), default=dict)
+    effective_train_args: Mapped[dict] = mapped_column(_json_type(), default=dict)
     result_metrics: Mapped[dict] = mapped_column(_json_type(), default=dict)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -58,7 +58,6 @@ class TrainingJobRow(Base):
             model_name=self.model_name,
             hyper_params=TrainingHyperParams(**(self.hyper_params or {})),
             status=self.status,  # type: ignore[arg-type]
-            dry_run=self.dry_run,
             celery_task_id=self.celery_task_id,
             execution_backend=self.execution_backend,  # type: ignore[arg-type]
             started_at=self.started_at,
@@ -69,6 +68,7 @@ class TrainingJobRow(Base):
             artifact_uri=self.artifact_uri,
             metrics_path=self.metrics_path,
             progress=self.progress or {},
+            effective_train_args=self.effective_train_args or {},
             result_metrics=self.result_metrics or {},
             error=self.error,
             error_message=self.error_message,
@@ -86,7 +86,6 @@ def _row_payload(job: TrainingJob) -> dict:
         "model_name": job.model_name,
         "hyper_params": job.hyper_params.model_dump(),
         "status": job.status,
-        "dry_run": job.dry_run,
         "celery_task_id": job.celery_task_id,
         "execution_backend": job.execution_backend,
         "started_at": job.started_at,
@@ -97,6 +96,7 @@ def _row_payload(job: TrainingJob) -> dict:
         "artifact_uri": job.artifact_uri,
         "metrics_path": job.metrics_path,
         "progress": job.progress,
+        "effective_train_args": job.effective_train_args,
         "result_metrics": job.result_metrics,
         "error": job.error,
         "error_message": job.error_message,

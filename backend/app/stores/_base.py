@@ -99,6 +99,16 @@ class JsonFileStore(Generic[T]):
     def count(self, predicate: Callable[[T], bool] | None = None) -> int:
         return len(self.list(predicate=predicate))
 
+    def latest(self, limit: int = 20) -> list[T]:
+        items = self.list()
+        return sorted(
+            items,
+            key=lambda item: str(
+                getattr(item, "updated_at", None) or getattr(item, "created_at", "")
+            ),
+            reverse=True,
+        )[:limit]
+
     def find_first(self, predicate: Callable[[T], bool]) -> T | None:
         for item in self.list():
             if predicate(item):
@@ -126,4 +136,14 @@ def shared_storage_root() -> Path:
         directory = policy.get("shared_root") or "data/agent_shared"
     except Exception:
         directory = "data/agent_shared"
-    return Path(directory)
+    path = Path(directory).expanduser()
+    if path.is_absolute():
+        return path
+
+    # Store locations must not depend on the shell directory used to start
+    # FastAPI or Celery.  A relative path otherwise gives the API and worker
+    # different source-of-truth directories when one is started from
+    # ``backend/`` and the other from the repository root.
+    from backend.app.core.config import PROJECT_ROOT
+
+    return (PROJECT_ROOT / path).resolve()

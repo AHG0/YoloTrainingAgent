@@ -7,26 +7,22 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import shutil
-import threading
 import time
 import traceback
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from backend.app.core.config import PROJECT_ROOT, settings
+from backend.app.core.time import now_iso
 from backend.app.models.training import TrainingJob
 from backend.app.stores import dataset_version_store
-from backend.app.core.config import settings
-
-
-_ACTIVE_THREADS: dict[str, threading.Thread] = {}
-_ACTIVE_THREADS_LOCK = threading.Lock()
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_iso()
 
 
 def _ultralytics_available() -> bool:
@@ -70,25 +66,48 @@ def _resolve_device(requested: str | None) -> tuple[str, str | None]:
         if cuda_available and idx.isdigit() and int(idx) < cuda_count:
             return idx, f"device={requested} resolved to '{idx}'"
         return "cpu", f"device={requested} not available; fell back to 'cpu'"
-    if all(part.strip().isdigit() for part in raw.split(",") if part.strip()):
-        if cuda_available:
-            return raw, None
-        return "cpu", f"device={requested} requested but no cuda available; fell back to 'cpu'"
+    parts = [part.strip() for part in raw.split(",")]
+    if parts and all(part and part.isdigit() for part in parts):
+        indices = [int(part) for part in parts]
+        if cuda_available and all(index < cuda_count for index in indices):
+            return ",".join(parts), None
+        return "cpu", (
+            f"device={requested} requested unavailable CUDA indices; "
+            f"cuda_available={cuda_available}, cuda_device_count={cuda_count}; "
+            "no cuda available for the full selection; fell back to 'cpu'"
+        )
     return "cpu", f"device={requested} unrecognized; fell back to 'cpu'"
+
+
+def validate_training_device(requested: str | None) -> str:
+    """Resolve a device and fail before enqueueing a job that cannot run."""
+    resolved, _note = _resolve_device(requested)
+    if settings.trainer_require_gpu:
+        cuda_available, cuda_count = _torch_cuda_state()
+        is_cuda_selection = resolved not in {"cpu", "mps"}
+        if not cuda_available or cuda_count <= 0 or not is_cuda_selection:
+            raise ValueError(
+                "GPU training is required but CUDA is unavailable or the requested device is invalid. "
+                f"requested_device={requested!r}, resolved_device={resolved!r}, "
+                f"cuda_available={cuda_available}, cuda_device_count={cuda_count}."
+            )
+    return resolved
 
 
 def _resolve_data_yaml(dataset_id: str) -> Path | None:
     dv = dataset_version_store.get(dataset_id)
     if dv is not None and dv.data_yaml_path:
         registered = Path(dv.data_yaml_path)
+        if not registered.is_absolute():
+            registered = (PROJECT_ROOT / registered).resolve()
         if registered.exists():
             return registered
-    candidate = Path("data/agent_shared/dataset_exports") / dataset_id / "data.yaml"
+    candidate = PROJECT_ROOT / "data" / "agent_shared" / "dataset_exports" / dataset_id / "data.yaml"
     return candidate if candidate.exists() else None
 
 
 def _training_jobs_base_dir() -> Path:
-    return Path("data/agent_shared/training_jobs")
+    return PROJECT_ROOT / "data" / "agent_shared" / "training_jobs"
 
 
 def _ensure_dirs(job: TrainingJob) -> tuple[Path, Path]:
@@ -115,27 +134,11 @@ def _write_metrics(metrics_path: Path, job: TrainingJob, metrics: dict[str, floa
     payload = {
         "job_id": job.job_id,
         "dataset_id": job.dataset_id,
-        "dry_run": job.dry_run,
         "metrics": metrics,
         "hyper_params": job.hyper_params.model_dump(),
         "created_at": _now_iso(),
     }
     metrics_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _is_thread_alive(job_id: str) -> bool:
-    with _ACTIVE_THREADS_LOCK:
-        thread = _ACTIVE_THREADS.get(job_id)
-        if thread is None:
-            return False
-        if thread.is_alive():
-            return True
-        _ACTIVE_THREADS.pop(job_id, None)
-        return False
-
-
-def is_job_active(job_id: str) -> bool:
-    return _is_thread_alive(job_id)
 
 
 def _extract_metrics_from_results_csv(results_csv: Path) -> tuple[dict[str, float], int | None]:
@@ -154,24 +157,14 @@ def _extract_metrics_from_results_csv(results_csv: Path) -> tuple[dict[str, floa
         if key is None:
             continue
         try:
-            metrics[key.strip()] = float(value)
+            parsed = float(value)
+            if math.isfinite(parsed):
+                metrics[key.strip()] = parsed
         except (TypeError, ValueError):
             continue
     epoch_value = metrics.get("epoch")
     last_epoch = int(epoch_value) if epoch_value is not None else None
     return metrics, last_epoch
-
-
-def _run_dry(job: TrainingJob, log_path: Path, artifact_dir: Path, weights_path: Path) -> dict[str, float]:
-    _append_log(log_path, f"[dry-run] start job={job.job_id} dataset={job.dataset_id}")
-    for i in range(1, 4):
-        time.sleep(0.05)
-        _append_log(log_path, f"[dry-run] epoch {i}/3 box_loss=0.{50 - i * 5}")
-    (artifact_dir / "best.pt").write_bytes(b"DRY_RUN_BEST_WEIGHTS")
-    (artifact_dir / "last.pt").write_bytes(b"DRY_RUN_LAST_WEIGHTS")
-    weights_path.write_bytes((artifact_dir / "best.pt").read_bytes())
-    _append_log(log_path, f"[dry-run] done, fake artifacts at {artifact_dir}")
-    return {"map50": 0.42, "precision": 0.55, "recall": 0.50, "fitness": 0.48}
 
 
 class _LiveProgressReporter:
@@ -185,6 +178,8 @@ class _LiveProgressReporter:
         self.last_stage: str | None = None
         self.epoch_index = 0
         self.logged_epochs: set[int] = set()
+        self.stage_batch_counts: dict[tuple[int, str], int] = {}
+        self.persistence_degraded = False
 
     @staticmethod
     def _length(value: object) -> int | None:
@@ -193,23 +188,37 @@ class _LiveProgressReporter:
         except (TypeError, AttributeError):
             return None
 
-    def update(self, stage: str, source: object, *, force: bool = False) -> None:
+    def update(
+        self,
+        stage: str,
+        source: object,
+        *,
+        force: bool = False,
+        advance_batch: bool = False,
+    ) -> None:
         now = time.monotonic()
-        if not force and stage == self.last_stage and now - self.last_update < 2.0:
-            return
-
         trainer = getattr(source, "trainer", None) or source
         source_epoch = getattr(trainer, "epoch", None)
         if source_epoch is not None:
             self.epoch_index = max(0, int(source_epoch or 0))
         epoch_index = self.epoch_index
+        counter_key = (epoch_index, stage)
+        if advance_batch:
+            self.stage_batch_counts[counter_key] = self.stage_batch_counts.get(counter_key, 0) + 1
+        if not force and stage == self.last_stage and now - self.last_update < 2.0:
+            return
+
         current_epoch = min(epoch_index + 1, self.job.hyper_params.epochs)
-        batch_index = int(getattr(source, "batch_i", getattr(trainer, "batch_idx", 0)) or 0)
+        reported_batch_index = getattr(source, "batch_i", getattr(trainer, "batch_idx", None))
+        if reported_batch_index is None:
+            batch = self.stage_batch_counts.get(counter_key, 0)
+        else:
+            batch = int(reported_batch_index or 0) + 1
         loader = getattr(source, "dataloader", None)
         if loader is None:
             loader = getattr(trainer, "train_loader", None)
         batches = self._length(loader)
-        batch = min(batch_index + 1, batches) if batches else batch_index + 1
+        batch = min(batch, batches) if batches else batch
         batch_fraction = min(1.0, batch / batches) if batches else 0.0
         if stage == "training":
             phase_fraction = batch_fraction * 0.85
@@ -221,10 +230,14 @@ class _LiveProgressReporter:
             phase_fraction = 0.0
         overall = min(99.0, ((epoch_index + phase_fraction) / max(self.job.hyper_params.epochs, 1)) * 100.0)
 
+        completed_epochs = current_epoch if stage == "epoch_complete" else epoch_index
         progress = {
             **self.job.progress,
             "stage": stage,
-            "epoch": epoch_index,
+            # ``epoch`` is the number of fully completed epochs. Keeping this
+            # one-based at epoch boundaries makes persisted checkpoint progress
+            # and the resumed UI agree with Ultralytics results.csv.
+            "epoch": completed_epochs,
             "current_epoch": current_epoch,
             "epochs": self.job.hyper_params.epochs,
             "batch": batch,
@@ -236,7 +249,9 @@ class _LiveProgressReporter:
             normalized_metrics: dict[str, float] = {}
             for key, value in metrics.items():
                 try:
-                    normalized_metrics[str(key)] = float(value)
+                    parsed = float(value)
+                    if math.isfinite(parsed):
+                        normalized_metrics[str(key)] = parsed
                 except (TypeError, ValueError):
                     continue
             progress.update(normalized_metrics)
@@ -260,8 +275,14 @@ class _LiveProgressReporter:
         if self.on_update is not None:
             try:
                 self.on_update(self.job)
+                self.persistence_degraded = False
             except Exception as exc:
-                _append_log(self.log_path, f"WARN: failed to persist live progress: {exc}")
+                # Do not emit the same database outage every two seconds. One
+                # warning preserves the evidence while keeping the training log
+                # focused on epoch results.
+                if not self.persistence_degraded:
+                    _append_log(self.log_path, f"WARN: failed to persist live progress: {exc}")
+                    self.persistence_degraded = True
 
 
 def _run_ultralytics(
@@ -274,6 +295,9 @@ def _run_ultralytics(
 ) -> dict[str, float]:
     from ultralytics import YOLO  # type: ignore
 
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    weights_path.parent.mkdir(parents=True, exist_ok=True)
+
     try:
         import cv2  # type: ignore
 
@@ -283,7 +307,7 @@ def _run_ultralytics(
 
     hp = job.hyper_params
     resolved_device, device_note = _resolve_device(hp.device)
-    if settings.trainer_require_gpu and resolved_device == "cpu":
+    if settings.trainer_require_gpu and resolved_device in {"cpu", "mps"}:
         cuda_available, cuda_count = _torch_cuda_state()
         raise RuntimeError(
             "GPU training is required but CUDA is unavailable or the requested device is invalid. "
@@ -306,12 +330,36 @@ def _run_ultralytics(
     # limits. Celery already isolates the training process, so loading data in
     # that process is the safe default. Users may still explicitly override it.
     train_extra.setdefault("workers", 0 if os.name == "nt" else 4)
+    # Ultralytics optimizer=auto ignores lr0. Use a stable explicit optimizer so
+    # the Agent's audited learning-rate decision is the value actually trained.
+    train_extra.setdefault("optimizer", "SGD")
+    resume_from = job.progress.get("resume_from")
+    resume_path = Path(str(resume_from)) if resume_from else None
+    job.effective_train_args = {
+        "model_source": str(resume_path) if resume_path is not None else hp.base_weights,
+        "data": str(data_yaml.resolve()),
+        "epochs": hp.epochs,
+        "imgsz": hp.imgsz,
+        "batch": hp.batch,
+        "lr0": hp.lr0,
+        "patience": hp.patience,
+        "device": resolved_device,
+        "seed": hp.seed,
+        "optimizer": train_extra["optimizer"],
+        "workers": train_extra["workers"],
+        "resume": resume_path is not None,
+        "extra_train_args": dict(train_extra),
+    }
+    _append_log(
+        log_path,
+        f"effective optimizer={train_extra['optimizer']} lr0={hp.lr0} workers={train_extra['workers']}",
+    )
+    if on_update is not None:
+        on_update(job)
 
     project_dir = (_training_jobs_base_dir() / "runs").resolve()
     project_dir.mkdir(parents=True, exist_ok=True)
     expected_save_dir = project_dir / job.job_id
-    resume_from = job.progress.get("resume_from")
-    resume_path = Path(str(resume_from)) if resume_from else None
     if resume_path is not None and not resume_path.exists():
         raise RuntimeError(f"resume checkpoint not found: {resume_path}")
     model = YOLO(str(resume_path) if resume_path is not None else hp.base_weights)
@@ -319,10 +367,10 @@ def _run_ultralytics(
     add_callback = getattr(model, "add_callback", None)
     if callable(add_callback):
         add_callback("on_train_start", lambda trainer: reporter.update("initializing", trainer, force=True))
-        add_callback("on_train_batch_end", lambda trainer: reporter.update("training", trainer))
+        add_callback("on_train_batch_end", lambda trainer: reporter.update("training", trainer, advance_batch=True))
         add_callback("on_train_epoch_end", lambda trainer: reporter.update("training_epoch_complete", trainer, force=True))
         add_callback("on_val_start", lambda validator: reporter.update("validating", validator, force=True))
-        add_callback("on_val_batch_end", lambda validator: reporter.update("validating", validator))
+        add_callback("on_val_batch_end", lambda validator: reporter.update("validating", validator, advance_batch=True))
         add_callback("on_fit_epoch_end", lambda trainer: reporter.update("epoch_complete", trainer, force=True))
         add_callback("on_train_end", lambda trainer: reporter.update("finalizing", trainer, force=True))
     if resume_path is not None:
@@ -353,7 +401,7 @@ def _run_ultralytics(
         shutil.copyfile(best_pt, weights_path)
         _append_log(log_path, f"copied best.pt to {weights_path}")
     else:
-        _append_log(log_path, f"WARN: best.pt not found under {save_dir}")
+        raise RuntimeError(f"training finished without a best.pt artifact under {save_dir}")
     if last_pt.exists():
         shutil.copyfile(last_pt, artifact_dir / "last.pt")
     else:
@@ -364,11 +412,15 @@ def _run_ultralytics(
     if isinstance(rdict, dict):
         for key, value in rdict.items():
             try:
-                metrics[str(key)] = float(value)
+                parsed = float(value)
+                if math.isfinite(parsed):
+                    metrics[str(key)] = parsed
             except (TypeError, ValueError):
                 continue
     if not metrics:
         metrics, _ = _extract_metrics_from_results_csv(save_dir / "results.csv")
+    if not metrics:
+        raise RuntimeError(f"training finished without finite evaluation metrics under {save_dir}")
     return metrics
 
 
@@ -380,11 +432,13 @@ def run_training_job(
     artifact_dir = _artifact_dir(job)
     metrics_path = artifact_dir / "metrics.json"
 
+    previous_elapsed_ms = max(0, job.elapsed_ms)
     job.log_path = str(log_path)
     job.artifact_uri = str(artifact_dir)
     job.metrics_path = str(metrics_path)
     job.status = "running"
-    job.started_at = _now_iso()
+    if not job.started_at:
+        job.started_at = _now_iso()
     job.finished_at = None
     job.error = None
     job.error_message = None
@@ -400,66 +454,70 @@ def run_training_job(
 
     started = time.monotonic()
     try:
-        if job.dry_run:
-            metrics = _run_dry(job, log_path, artifact_dir, weights_path)
-        else:
-            if not _ultralytics_available():
-                raise RuntimeError(
-                    "Ultralytics is not installed; refusing to replace a real training job with a dry-run"
-                )
-            data_yaml = _resolve_data_yaml(job.dataset_id)
-            if data_yaml is None:
-                raise RuntimeError(
-                    f"data.yaml not found; please POST /api/datasets/{job.dataset_id}/export-yolo first"
-                )
-            metrics = _run_ultralytics(job, data_yaml, log_path, artifact_dir, weights_path, on_update)
+        if not _ultralytics_available():
+            raise RuntimeError("Ultralytics is not installed; real YOLO training cannot start")
+        data_yaml = _resolve_data_yaml(job.dataset_id)
+        if data_yaml is None:
+            raise RuntimeError(
+                f"data.yaml not found; please POST /api/datasets/{job.dataset_id}/export-yolo first"
+            )
+        metrics = _run_ultralytics(job, data_yaml, log_path, artifact_dir, weights_path, on_update)
 
+        csv_metrics, completed_epochs = _extract_metrics_from_results_csv(
+            _training_jobs_base_dir() / "runs" / job.job_id / "results.csv"
+        )
+        if csv_metrics:
+            # results.csv is the durable per-epoch source of truth and includes
+            # losses/LR fields that the final Ultralytics result may omit.
+            metrics = {**metrics, **csv_metrics}
+
+        if not weights_path.is_file() or weights_path.stat().st_size <= 0:
+            raise RuntimeError(f"training did not produce a usable weights artifact: {weights_path}")
         job.weights_path = str(weights_path)
         job.result_metrics = metrics
         _write_metrics(metrics_path, job, metrics)
         job.status = "succeeded"
         job.progress = {
             "stage": "finished",
-            "epoch": job.hyper_params.epochs,
+            "epoch": completed_epochs or job.hyper_params.epochs,
+            "current_epoch": completed_epochs or job.hyper_params.epochs,
             "epochs": job.hyper_params.epochs,
+            "percent": 100.0,
+            "early_stopped": bool(
+                completed_epochs is not None and completed_epochs < job.hyper_params.epochs
+            ),
         }
         _append_log(log_path, f"job succeeded metrics={json.dumps(metrics)}")
     except Exception as exc:
+        progress_before_failure = dict(job.progress)
+        run_dir = _training_jobs_base_dir() / "runs" / job.job_id
+        checkpoint = run_dir / "weights" / "last.pt"
+        csv_metrics, completed_epochs = _extract_metrics_from_results_csv(run_dir / "results.csv")
+        if csv_metrics:
+            job.result_metrics = csv_metrics
+        failure_epoch = max(
+            int(progress_before_failure.get("epoch", 0) or 0),
+            completed_epochs or 0,
+        )
         job.status = "failed"
         job.error = f"{exc.__class__.__name__}: {exc}"
         job.error_message = job.error
         job.progress = {
             "stage": "failed",
-            "epoch": job.progress.get("epoch", 0),
+            "epoch": failure_epoch,
+            "current_epoch": max(
+                failure_epoch,
+                int(progress_before_failure.get("current_epoch", failure_epoch) or failure_epoch),
+            ),
             "epochs": job.hyper_params.epochs,
+            "resume_available": checkpoint.is_file(),
         }
         _append_log(log_path, "TRACEBACK:\n" + traceback.format_exc())
     finally:
-        job.elapsed_ms = int((time.monotonic() - started) * 1000)
+        job.elapsed_ms = previous_elapsed_ms + int((time.monotonic() - started) * 1000)
         job.finished_at = _now_iso()
         on_update(job)
     return job
-
-
-def run_in_background(
-    job: TrainingJob, on_update: Callable[[TrainingJob], None]
-) -> threading.Thread:
-    def _target() -> None:
-        try:
-            run_training_job(job, on_update)
-        finally:
-            with _ACTIVE_THREADS_LOCK:
-                _ACTIVE_THREADS.pop(job.job_id, None)
-
-    thread = threading.Thread(
-        target=_target,
-        daemon=True,
-        name=f"trainer-{job.job_id}",
-    )
-    with _ACTIVE_THREADS_LOCK:
-        _ACTIVE_THREADS[job.job_id] = thread
-    thread.start()
-    return thread
 
 
 def is_ultralytics_installed() -> bool:
@@ -470,9 +528,9 @@ def runtime_snapshot() -> dict[str, object]:
     cuda_available, cuda_count = _torch_cuda_state()
     snapshot: dict[str, object] = {
         "ultralytics_installed": _ultralytics_available(),
+        "gpu_required": settings.trainer_require_gpu,
         "cuda_available": cuda_available,
         "cuda_device_count": cuda_count,
-        "default_dry_run": not _ultralytics_available(),
         "recommended_device": "0" if cuda_available else "cpu",
     }
     if cuda_available:

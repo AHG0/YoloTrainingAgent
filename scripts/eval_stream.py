@@ -1,9 +1,9 @@
 import json
+import os
 
 import httpx
 
-
-API_URL = "http://127.0.0.1:8000/api/agent/analyze/stream"
+API_URL = f"{os.getenv('API_BASE_URL', 'http://127.0.0.1:7000').rstrip('/')}/api/agent/analyze/stream"
 
 EXPECTED_NODES = [
     "prepare_context",

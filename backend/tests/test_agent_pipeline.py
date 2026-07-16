@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import json
 from typing import Any
 from unittest.mock import patch
 
@@ -112,12 +111,14 @@ class _FakeChat:
     def __init__(self, scripted_responses: list[str]) -> None:
         self.scripted_responses = list(scripted_responses)
         self.calls = 0
+        self.invocation_kwargs: list[dict[str, Any]] = []
 
-    def invoke(self, _messages: Any) -> Any:
+    def invoke(self, _messages: Any, **kwargs: Any) -> Any:
         if not self.scripted_responses:
             raise RuntimeError("FakeChat exhausted")
         content = self.scripted_responses.pop(0)
         self.calls += 1
+        self.invocation_kwargs.append(kwargs)
         return type("Resp", (), {"content": content})()
 
 
@@ -139,6 +140,7 @@ class TestLLMAdapter:
         assert payload["risk_level"] == "low"
         assert invocation.attempts == 1
         assert fake.calls == 1
+        assert fake.invocation_kwargs == [{"format": "json"}]
 
     def test_invoke_json_retries_on_bad_output_then_succeeds(self) -> None:
         adapter, fake = self._make_adapter([
@@ -181,7 +183,7 @@ class TestAgentGraphDegradedPath:
         alarm = _build_alarm()
 
         class _AllJunkChat:
-            def invoke(self, _messages: Any) -> Any:
+            def invoke(self, _messages: Any, **_kwargs: Any) -> Any:
                 return type("Resp", (), {"content": "totally not json"})()
 
         with patch.object(graph_module._primary_llm, "_chat", _AllJunkChat()):

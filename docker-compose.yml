@@ -1,4 +1,22 @@
 services:
+  mysql:
+    image: mysql:8.4
+    ports:
+      - "3307:3306"
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-gdsagent}
+      MYSQL_USER: ${MYSQL_USER:-gdsagent}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-gdsagent_dev}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-gdsagent_root_dev}
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-gdsagent_root_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   redis:
     image: redis:7-alpine
     ports:
@@ -15,10 +33,13 @@ services:
       - .env
     depends_on:
       - redis
+      - mysql
     environment:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
+      - STORAGE_BACKEND=mysql
     ports:
       - "8000:8000"
     volumes:
@@ -29,7 +50,7 @@ services:
       timeout: 5s
       retries: 3
 
-  worker:
+  worker-control:
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -37,10 +58,13 @@ services:
       - .env
     depends_on:
       - redis
+      - mysql
     environment:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
+      - STORAGE_BACKEND=mysql
     command:
       [
         "celery",
@@ -48,8 +72,40 @@ services:
         "backend.app.tasks.celery_app.celery_app",
         "worker",
         "--loglevel=INFO",
-        "--queues=trainer",
+        "--queues=agent.control",
+        "--pool=threads",
+        "--concurrency=4",
+        "--hostname=gdsagent-control@%h",
+      ]
+    volumes:
+      - ./data:/app/data
+
+  worker-gpu:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - mysql
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
+      - STORAGE_BACKEND=mysql
+    command:
+      [
+        "celery",
+        "-A",
+        "backend.app.tasks.celery_app.celery_app",
+        "worker",
+        "--loglevel=INFO",
+        "--queues=trainer.gpu,evaluation.gpu",
         "--pool=solo",
+        "--concurrency=1",
+        "--hostname=gdsagent-gpu@%h",
       ]
     volumes:
       - ./data:/app/data
@@ -66,3 +122,4 @@ services:
 
 volumes:
   redis_data:
+  mysql_data:

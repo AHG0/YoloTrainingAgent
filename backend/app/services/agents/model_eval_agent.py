@@ -23,6 +23,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
+from backend.app.core.config import PROJECT_ROOT
 from backend.app.core.model_registry import get_model_registry
 from backend.app.models.model_eval import (
     DeploymentSuggestion,
@@ -40,7 +41,6 @@ from backend.app.stores import (
     eval_metric_store,
     model_version_store,
 )
-
 
 _REGISTRY = get_model_registry()
 _POLICY = _REGISTRY.policy(
@@ -341,6 +341,8 @@ def write_report(state: ModelEvalState) -> ModelEvalState:
         audit=audit,
     )
     report_dir = Path(_POLICY.get("report_dir", "data/agent_shared/model_eval_reports"))
+    if not report_dir.is_absolute():
+        report_dir = PROJECT_ROOT / report_dir
     report_dir.mkdir(parents=True, exist_ok=True)
     target = report_dir / f"{report.report_id}.json"
     target.write_text(

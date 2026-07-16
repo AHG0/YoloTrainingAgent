@@ -1,7 +1,8 @@
-version: "1.0.0"
+version: "1.2.0"
 planner: constrained_generation
 required_discovery_tools:
   - list_dataset_versions
+  - inspect_dataset_quality
   - inspect_training_runtime
   - list_training_history
 parameters:
@@ -38,13 +39,36 @@ parameters:
     type: number
     strategy: bounded_generation
     exclusive_minimum: 0
-    maximum: 0.1
+    maximum: 0.02
   patience:
     type: integer
     strategy: bounded_generation
     minimum: 1
     maximum: 100
     relation: "patience <= epochs"
+  optimizer:
+    type: string
+    strategy: candidate_selection
+    values: [SGD, AdamW]
+  weight_decay:
+    type: number
+    strategy: bounded_generation
+    minimum: 0.0
+    maximum: 0.01
+  warmup_epochs:
+    type: number
+    strategy: bounded_generation
+    minimum: 0.0
+    maximum: 5.0
+  freeze:
+    type: integer
+    strategy: bounded_generation
+    minimum: 0
+    maximum: 20
+  augmentation_profile:
+    type: string
+    strategy: candidate_selection
+    values: [balanced, conservative, small_object]
   device:
     type: string
     strategy: user_controlled
@@ -59,3 +83,5 @@ safeguards:
   - campaign_round_budget
   - campaign_epoch_budget
   - fail_fast
+  - dataset_quality_gate
+  - approved_training_strategy_profiles

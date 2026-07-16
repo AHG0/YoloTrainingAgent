@@ -2,7 +2,6 @@ from pydantic import BaseModel
 
 from backend.app.models.alarm import Alarm, Detection
 
-
 DEFAULT_IMAGE_WIDTH = 640
 DEFAULT_IMAGE_HEIGHT = 480
 MIN_BBOX_AREA_RATIO = 0.002

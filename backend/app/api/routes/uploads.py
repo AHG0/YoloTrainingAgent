@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel
+
+from backend.app.core.config import PROJECT_ROOT
+from backend.app.core.time import now_iso
+from backend.app.services.upload_service import save_upload_limited, validate_image_file
 
 router = APIRouter(prefix="/uploads", tags=["uploads"])
 ALLOWED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
@@ -36,8 +39,7 @@ async def upload_images(files: list[UploadFile] = File(...)) -> UploadBatchRespo
     if not files or len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(status_code=400, detail=f"upload requires 1-{MAX_UPLOAD_FILES} image files")
     batch_id = f"upload_{uuid4().hex[:12]}"
-    upload_root = Path("data/uploads") / batch_id
-    upload_root.mkdir(parents=True, exist_ok=True)
+    upload_root = PROJECT_ROOT / "data" / "uploads" / batch_id
     records: list[UploadedImageRecord] = []
 
     for file in files:
@@ -48,18 +50,22 @@ async def upload_images(files: list[UploadFile] = File(...)) -> UploadBatchRespo
         try:
             if suffix not in ALLOWED_IMAGE_SUFFIXES:
                 raise ValueError(f"unsupported image type: {suffix or '(none)'}")
-            content = await file.read()
-            if not content:
-                raise ValueError("image file is empty")
-            if len(content) > MAX_IMAGE_BYTES:
-                raise ValueError(f"image exceeds {MAX_IMAGE_BYTES} bytes")
-            target.write_bytes(content)
+            size_bytes = await save_upload_limited(
+                file,
+                target,
+                max_bytes=MAX_IMAGE_BYTES,
+            )
+            try:
+                validate_image_file(target)
+            except ValueError:
+                target.unlink(missing_ok=True)
+                raise
             records.append(
                 UploadedImageRecord(
                     sample_id=sample_id,
                     filename=file.filename or safe_name,
                     image_uri=f"/uploads/{batch_id}/{safe_name}",
-                    size_bytes=len(content),
+                    size_bytes=size_bytes,
                     status="stored",
                 )
             )
@@ -74,6 +80,10 @@ async def upload_images(files: list[UploadFile] = File(...)) -> UploadBatchRespo
                     message=str(exc),
                 )
             )
+        finally:
+            # Unsupported extensions never reach the streaming helper, so the
+            # route remains responsible for closing every UploadFile.
+            await file.close()
 
     success_count = sum(1 for item in records if item.status == "stored")
     return UploadBatchResponse(
@@ -82,5 +92,5 @@ async def upload_images(files: list[UploadFile] = File(...)) -> UploadBatchRespo
         success_count=success_count,
         failed_count=len(records) - success_count,
         images=records,
-        created_at=datetime.now(timezone.utc).isoformat(),
+        created_at=now_iso(),
     )

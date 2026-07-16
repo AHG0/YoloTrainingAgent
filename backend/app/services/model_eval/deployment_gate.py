@@ -5,7 +5,6 @@ from typing import Literal
 
 from backend.app.services.model_eval.eval_runner import YoloEvalResult
 
-
 Decision = Literal["allow", "reject", "needs_review"]
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import re
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 import yaml  # type: ignore[import-not-found]
 from pydantic import BaseModel, Field
 
+from backend.app.core.config import PROJECT_ROOT
 from backend.app.models.dataset import DatasetSplit, DatasetVersion
 from backend.app.models.model_eval import ModelVersion, TrainingConfig
 from backend.app.services.exporters import export_dataset_to_yolo
@@ -36,16 +38,23 @@ def resolve_weights_path(model: ModelVersion) -> Path:
     notes = model.training_config.notes or ""
     match = re.search(r"weights_path=([^\s]+)", notes)
     if match:
-        return Path(match.group(1))
+        path = Path(match.group(1))
+        return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
     match = re.search(r"artifact_uri=([^\s]+)", notes)
     if match:
-        return Path(match.group(1)) / "best.pt"
-    return Path(model.description)
+        path = Path(match.group(1))
+        path = path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+        return path / "best.pt"
+    path = Path(model.description)
+    return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
 
 
 def resolve_data_yaml(dataset: DatasetVersion) -> Path:
-    if dataset.data_yaml_path and Path(dataset.data_yaml_path).exists():
-        source = Path(dataset.data_yaml_path)
+    configured = Path(dataset.data_yaml_path) if dataset.data_yaml_path else None
+    if configured is not None and not configured.is_absolute():
+        configured = (PROJECT_ROOT / configured).resolve()
+    if configured is not None and configured.exists():
+        source = configured
         if dataset.purpose == "holdout":
             data = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
             split_dirs = [
@@ -56,7 +65,7 @@ def resolve_data_yaml(dataset: DatasetVersion) -> Path:
             ]
             unique_dirs = list(dict.fromkeys(str(path.resolve()) for path in split_dirs if path.exists()))
             if unique_dirs:
-                generated_dir = Path("data/agent_shared/holdout_exports") / dataset.dataset_id
+                generated_dir = PROJECT_ROOT / "data" / "agent_shared" / "holdout_exports" / dataset.dataset_id
                 generated_dir.mkdir(parents=True, exist_ok=True)
                 generated = dict(data)
                 generated["train"] = unique_dirs[0]
@@ -68,7 +77,7 @@ def resolve_data_yaml(dataset: DatasetVersion) -> Path:
                 )
                 return target
         return source
-    candidate = Path("data/agent_shared/dataset_exports") / dataset.dataset_id / "data.yaml"
+    candidate = PROJECT_ROOT / "data" / "agent_shared" / "dataset_exports" / dataset.dataset_id / "data.yaml"
     if candidate.exists():
         return candidate
     frozen_ids = list(dict.fromkeys(dataset.split.holdout_sample_ids or dataset.split.val_sample_ids))
@@ -80,7 +89,7 @@ def resolve_data_yaml(dataset: DatasetVersion) -> Path:
         result = export_dataset_to_yolo(
             evaluation_view,
             samples,
-            Path("data/agent_shared/holdout_exports"),
+            PROJECT_ROOT / "data" / "agent_shared" / "holdout_exports",
         )
         if result.val_count <= 0:
             raise FileNotFoundError(
@@ -129,6 +138,26 @@ def evaluate_weights_on_holdout(
     return (runner or YoloEvaluationRunner()).evaluate(transient, holdout)
 
 
+def _release_cuda_cache() -> None:
+    """Release allocator cache between training, validation and prediction.
+
+    The Celery trainer uses a long-lived worker process. PyTorch otherwise
+    keeps the previous training/validation cache reserved, which made a small
+    holdout prediction intermittently fail with CUDA OOM even after training
+    had already completed successfully.
+    """
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except (ImportError, RuntimeError):
+        # Evaluation will report the real runtime error later. Cache cleanup is
+        # deliberately best-effort and must not mask a usable CPU runtime.
+        return
+
+
 class YoloEvaluationRunner:
     """Run Ultralytics validation and collect detections for error mining."""
 
@@ -152,11 +181,23 @@ class YoloEvaluationRunner:
         else:
             names = {i: str(v) for i, v in enumerate(names_raw)}
 
+        _release_cuda_cache()
         model_obj = YOLO(str(weights_path))
         # Holdout evaluation runs inside a Celery worker. On Windows, nested
         # DataLoader processes can fail to import the worker entry point and
         # crash the evaluation, so keep this small acceptance workload in-process.
-        metrics_obj = model_obj.val(data=str(data_yaml), split="val", verbose=False, workers=0)
+        # Ultralytics defaults to a much larger validation batch. That default
+        # can allocate more than an 8 GiB GPU when the candidate is YOLO11s/m.
+        # A release holdout is an acceptance check, so deterministic completion
+        # is more valuable than maximum validation throughput.
+        metrics_obj = model_obj.val(
+            data=str(data_yaml),
+            split="val",
+            verbose=False,
+            workers=0,
+            batch=1,
+        )
+        _release_cuda_cache()
         prediction_confidence = 0.25
         predictions = self._predict_boxes(model_obj, val_dirs, names, prediction_confidence)
         ground_truths = self._load_ground_truths(val_dirs, names, Image)
@@ -187,32 +228,46 @@ class YoloEvaluationRunner:
         images = _image_files(val_dirs)
         if not images:
             return []
-        results = model_obj.predict(
-            source=[str(p) for p in images],
-            conf=confidence_threshold,
-            verbose=False,
-            save=False,
-        )
         boxes: list[DetectionBox] = []
-        for result in results:
-            image_path = Path(getattr(result, "path", ""))
-            sample_id = image_path.stem
-            xyxy = getattr(getattr(result, "boxes", None), "xyxy", [])
-            cls = getattr(getattr(result, "boxes", None), "cls", [])
-            conf = getattr(getattr(result, "boxes", None), "conf", [])
-            for idx, coords in enumerate(xyxy):
-                class_id = int(cls[idx].item() if hasattr(cls[idx], "item") else cls[idx])
-                score = float(conf[idx].item() if hasattr(conf[idx], "item") else conf[idx])
-                values = [float(v.item() if hasattr(v, "item") else v) for v in coords]
-                boxes.append(
-                    DetectionBox(
-                        sample_id=sample_id,
-                        class_name=names.get(class_id, str(class_id)),
-                        confidence=score,
-                        bbox=values,
-                        image_path=str(image_path),
-                    )
+        # A path list is treated as one inference batch by Ultralytics even
+        # with stream=True. Feeding a large validation split in one call can
+        # therefore allocate tens of GiB before the generator yields. Bound
+        # each call independently so error mining fits on an 8 GiB GPU.
+        prediction_batch_size = 1
+        for start in range(0, len(images), prediction_batch_size):
+            image_batch = images[start:start + prediction_batch_size]
+            results = model_obj.predict(
+                source=[str(path) for path in image_batch],
+                conf=confidence_threshold,
+                verbose=False,
+                save=False,
+                stream=True,
+            )
+            for result_index, result in enumerate(results):
+                # Ultralytics may label a list-of-paths batch as image0/image1
+                # even though ordering still matches the supplied source list.
+                image_path = (
+                    image_batch[result_index]
+                    if result_index < len(image_batch)
+                    else Path(getattr(result, "path", ""))
                 )
+                sample_id = image_path.stem
+                xyxy = getattr(getattr(result, "boxes", None), "xyxy", [])
+                cls = getattr(getattr(result, "boxes", None), "cls", [])
+                conf = getattr(getattr(result, "boxes", None), "conf", [])
+                for idx, coords in enumerate(xyxy):
+                    class_id = int(cls[idx].item() if hasattr(cls[idx], "item") else cls[idx])
+                    score = float(conf[idx].item() if hasattr(conf[idx], "item") else conf[idx])
+                    values = [float(v.item() if hasattr(v, "item") else v) for v in coords]
+                    boxes.append(
+                        DetectionBox(
+                            sample_id=sample_id,
+                            class_name=names.get(class_id, str(class_id)),
+                            confidence=score,
+                            bbox=values,
+                            image_path=str(image_path),
+                        )
+                    )
         return boxes
 
     def _load_ground_truths(self, val_dirs: list[Path], names: dict[int, str], image_module: Any) -> list[DetectionBox]:

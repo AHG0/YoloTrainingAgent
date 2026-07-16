@@ -6,7 +6,6 @@ from backend.app.api.routes import model_eval as model_eval_route
 from backend.app.main import app
 from backend.app.stores.model_version_store import ModelVersionStore
 
-
 client = TestClient(app)
 
 
@@ -42,6 +41,19 @@ def test_upload_images_rejects_non_image_extension() -> None:
     assert "unsupported image type" in payload["images"][0]["message"]
 
 
+def test_upload_images_rejects_non_image_bytes_with_image_extension() -> None:
+    response = client.post(
+        "/api/uploads/images",
+        files=[("files", ("disguised.png", b"<script>alert(1)</script>", "image/png"))],
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["success_count"] == 0
+    assert payload["failed_count"] == 1
+    assert "not a valid image" in payload["images"][0]["message"]
+
+
 def test_alarm_image_upload_rejects_empty_file() -> None:
     response = client.post(
         "/api/alarms/upload-image",
@@ -55,7 +67,7 @@ def test_alarm_image_upload_rejects_empty_file() -> None:
 def test_trainer_rejects_zero_epochs_before_enqueue() -> None:
     response = client.post(
         "/api/trainer/jobs",
-        json={"dataset_id": "does_not_matter", "epochs": 0, "dry_run": True},
+        json={"dataset_id": "does_not_matter", "epochs": 0},
     )
 
     assert response.status_code == 422

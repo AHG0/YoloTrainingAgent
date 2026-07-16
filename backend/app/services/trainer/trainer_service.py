@@ -8,33 +8,35 @@ from __future__ import annotations
 
 import shutil
 import uuid
+from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from backend.app.core.config import PROJECT_ROOT, settings
+from backend.app.core.time import now_beijing, now_compact, now_iso
 from backend.app.models.model_eval import ModelVersion, TrainingConfig
 from backend.app.models.training import TrainingHyperParams, TrainingJob
+from backend.app.services.agents.training_decision_space import load_training_decision_space
+from backend.app.services.trainer import trainer_runner
 from backend.app.stores import (
     dataset_version_store,
     model_version_store,
     training_job_store,
 )
-from backend.app.services.trainer import trainer_runner
-from backend.app.core.config import settings
 
 
 def _now_compact() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return now_compact()
 
 
 @dataclass
 class SubmitTrainingRequest:
     dataset_id: str
-    task: str = "person_detect"
-    model_name: str = "yolov8n_custom"
+    task: str | None = None
+    model_name: str | None = None
     hyper_params: TrainingHyperParams | None = None
-    dry_run: bool = False
     notes: str = ""
 
 
@@ -52,26 +54,45 @@ def _parse_started_at(job: TrainingJob) -> datetime | None:
 
 
 def _job_run_dir(job: TrainingJob) -> Path:
-    return Path("data/agent_shared/training_jobs/runs") / job.job_id
+    return PROJECT_ROOT / "data" / "agent_shared" / "training_jobs" / "runs" / job.job_id
 
 
 def _job_weights_path(job: TrainingJob) -> Path:
-    return Path("data/agent_shared/training_jobs/weights") / f"{job.job_id}.pt"
+    return PROJECT_ROOT / "data" / "agent_shared" / "training_jobs" / "weights" / f"{job.job_id}.pt"
+
+
+def _managed_training_path(raw: str | Path) -> Path | None:
+    path = Path(raw)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    resolved = path.resolve()
+    root = (PROJECT_ROOT / "data" / "agent_shared" / "training_jobs").resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return None
+    return resolved
 
 
 def _append_reconcile_log(job: TrainingJob, message: str) -> None:
     if not job.log_path:
         return
     try:
-        log_path = Path(job.log_path)
+        log_path = _managed_training_path(job.log_path)
+        if log_path is None:
+            return
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now(timezone.utc).isoformat()}] {message}\n")
+            f.write(f"[{now_iso()}] {message}\n")
     except Exception:
         pass
 
 
-def dispatch_training_task(job_id: str) -> Any:
+def _new_training_task_id() -> str:
+    return f"train-{uuid.uuid4().hex}"
+
+
+def dispatch_training_task(job_id: str, *, task_id: str) -> Any:
     """Submit a YOLO training task to Celery.
 
     Imported lazily to keep unit tests and local tooling from requiring Celery
@@ -79,13 +100,30 @@ def dispatch_training_task(job_id: str) -> Any:
     """
     from backend.app.tasks.training_tasks import train_yolo_task
 
-    return train_yolo_task.delay(job_id)
+    return train_yolo_task.apply_async(
+        args=[job_id],
+        task_id=task_id,
+        queue=settings.trainer_task_queue,
+    )
 
 
-def training_queue_available() -> bool:
-    """Require both Redis and a worker consuming the trainer queue."""
+def celery_queue_availability() -> dict[str, bool]:
+    """Return readiness for every durable execution lane.
+
+    A Windows solo GPU worker cannot answer inspection while it is training.
+    A Celery-owned active training job is therefore valid liveness evidence for
+    both queues consumed by that GPU worker. The CPU control queue must remain
+    independently visible so planning is never hidden behind a long YOLO job.
+    """
+    required = {
+        settings.agent_control_task_queue,
+        settings.trainer_task_queue,
+        settings.evaluation_task_queue,
+    }
+    availability = {queue: False for queue in required}
     try:
         from redis import Redis
+
         from backend.app.tasks.celery_app import celery_app
 
         client = Redis.from_url(
@@ -93,44 +131,209 @@ def training_queue_available() -> bool:
             socket_connect_timeout=settings.trainer_queue_probe_timeout_seconds,
             socket_timeout=settings.trainer_queue_probe_timeout_seconds,
         )
-        if not client.ping():
-            return False
+        try:
+            if not client.ping():
+                return availability
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
         inspector = celery_app.control.inspect(timeout=max(1.0, settings.trainer_queue_probe_timeout_seconds))
         queues_by_worker = inspector.active_queues() or {}
-        return any(
-            queue.get("name") == settings.trainer_task_queue
+        visible = {
+            str(queue.get("name"))
             for queues in queues_by_worker.values()
             for queue in queues
-        )
+            if queue.get("name")
+        }
+        for queue in availability:
+            availability[queue] = queue in visible
+        if active_celery_jobs():
+            availability[settings.trainer_task_queue] = True
+            availability[settings.evaluation_task_queue] = True
+        return availability
     except Exception:
-        return False
+        return availability
 
 
-def _start_local_fallback(job: TrainingJob, reason: str) -> TrainingJob:
-    job.execution_backend = "local_thread"
-    job.notes = f"{job.notes}\nexecution_backend=local_thread; fallback_reason={reason}".strip()
-    job.progress = {**job.progress, "stage": "queued_local", "execution_backend": "local_thread"}
-    _persist(job)
-    trainer_runner.run_in_background(job, _persist)
+def training_queue_available() -> bool:
+    return celery_queue_availability()[settings.trainer_task_queue]
+
+
+def required_celery_queues_available() -> bool:
+    return all(celery_queue_availability().values())
+
+
+def active_celery_jobs() -> list[tuple[TrainingJob, str]]:
+    """Return jobs whose Celery state proves a live worker owns them.
+
+    A persisted ``running`` flag survives process crashes. Treating that flag as
+    worker liveness caused stale jobs to hide an unavailable queue. Celery's
+    STARTED/RETRY state is stored in the result backend and remains observable
+    while a Windows solo worker is too busy to answer control inspection.
+    """
+    try:
+        from backend.app.tasks.celery_app import celery_app
+
+        active: list[tuple[TrainingJob, str]] = []
+        jobs = training_job_store.list(
+            lambda item: item.status == "running"
+            and item.execution_backend == "celery"
+            and bool(item.celery_task_id)
+        )
+        for job in jobs:
+            try:
+                state = str(celery_app.AsyncResult(job.celery_task_id).state).upper()
+            except Exception:
+                continue
+            if state in {"STARTED", "RETRY"}:
+                active.append((job, state))
+        return active
+    except Exception:
+        return []
+
+
+def _elapsed_ms(job: TrainingJob) -> int:
+    started = _parse_started_at(job)
+    if started is None:
+        return job.elapsed_ms
+    try:
+        current_attempt = max(0, int((now_beijing() - started).total_seconds() * 1000))
+    except (TypeError, ValueError):
+        return job.elapsed_ms
+    return max(job.elapsed_ms, current_attempt)
+
+
+def _celery_failure_message(async_result: Any, state: str) -> str:
+    try:
+        detail = str(async_result.result or async_result.info or state)
+    except Exception:
+        detail = state
+    # Result backends may contain a full traceback. Keep the canonical job row
+    # bounded; the complete worker traceback belongs in the Celery backend/log.
+    detail = detail.strip().replace("\x00", "")[:2000]
+    return f"Celery training task ended in {state}: {detail or state}"
+
+
+def _reconcile_terminal_celery_state(job: TrainingJob) -> TrainingJob:
+    """Converge a non-terminal database row with Celery's terminal result.
+
+    A worker normally persists the domain result before Celery stores SUCCESS
+    or FAILURE. This is a recovery path for database outages or a worker loss
+    during the final write, so API polling cannot leave a job permanently
+    ``running`` after the actual task has stopped.
+    """
+    if job.status not in {"pending", "running"} or not job.celery_task_id:
+        return job
+    try:
+        from backend.app.tasks.celery_app import celery_app
+
+        async_result = celery_app.AsyncResult(job.celery_task_id)
+        state = str(async_result.state).upper()
+    except Exception:
+        # A result-backend outage is not evidence that the training task died.
+        return job
+
+    if state not in {"SUCCESS", "FAILURE", "REVOKED"}:
+        return job
+
+    # The worker may have completed its write between this API read and the
+    # result-backend lookup. Prefer that newer terminal snapshot.
+    current = training_job_store.get(job.job_id)
+    if current is not None and current.status in {"succeeded", "failed", "cancelled"}:
+        return current
+    if current is not None:
+        job = current
+
+    run_dir = _job_run_dir(job)
+    csv_metrics, completed_epochs = trainer_runner._extract_metrics_from_results_csv(  # noqa: SLF001
+        run_dir / "results.csv"
+    )
+    checkpoint = run_dir / "weights" / "last.pt"
+
+    if state == "SUCCESS":
+        try:
+            payload = async_result.result
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and payload.get("status") == "succeeded":
+            job.status = "succeeded"
+            job.artifact_uri = payload.get("artifact_uri") or job.artifact_uri
+            job.weights_path = payload.get("weights_path") or job.weights_path
+            job.metrics_path = payload.get("metrics_path") or job.metrics_path
+            returned_metrics = payload.get("result_metrics")
+            if isinstance(returned_metrics, dict):
+                job.result_metrics = returned_metrics
+            elif csv_metrics:
+                job.result_metrics = csv_metrics
+            returned_progress = payload.get("progress")
+            job.progress = (
+                dict(returned_progress)
+                if isinstance(returned_progress, dict)
+                else {
+                    "stage": "finished",
+                    "epoch": completed_epochs or job.hyper_params.epochs,
+                    "epochs": job.hyper_params.epochs,
+                    "percent": 100.0,
+                }
+            )
+            job.error = None
+            job.error_message = None
+        else:
+            # SUCCESS without the executor contract is inconsistent and must
+            # not be presented as a successful model artifact.
+            job.status = "failed"
+            job.error = "Celery task reported SUCCESS without a succeeded training result"
+            job.error_message = job.error
+            job.progress = {
+                **job.progress,
+                "stage": "failed",
+                "epoch": completed_epochs or int(job.progress.get("epoch", 0) or 0),
+                "current_epoch": completed_epochs or int(job.progress.get("current_epoch", 0) or 0),
+                "epochs": job.hyper_params.epochs,
+                "resume_available": checkpoint.is_file(),
+            }
+    else:
+        job.status = "cancelled" if state == "REVOKED" else "failed"
+        job.error = _celery_failure_message(async_result, state)
+        job.error_message = job.error
+        if csv_metrics:
+            job.result_metrics = csv_metrics
+        job.progress = {
+            **job.progress,
+            "stage": "cancelled" if state == "REVOKED" else "failed",
+            "epoch": completed_epochs or int(job.progress.get("epoch", 0) or 0),
+            "current_epoch": completed_epochs or int(job.progress.get("current_epoch", 0) or 0),
+            "epochs": job.hyper_params.epochs,
+            "resume_available": checkpoint.is_file(),
+        }
+
+    job.elapsed_ms = _elapsed_ms(job)
+    job.finished_at = now_iso()
+    _append_reconcile_log(job, f"reconciled Celery task state={state} as job status={job.status}")
+    training_job_store.upsert(job)
     return job
 
 
 def reconcile_job(job: TrainingJob) -> TrainingJob:
-    """Repair stale legacy thread jobs.
+    """Repair stale jobs created before Celery became mandatory.
 
     Celery jobs are reconciled by the worker updating the shared store. This
     function deliberately avoids marking Celery-owned running jobs as failed
     just because the API process has no local thread.
     """
+    if job.status == "failed":
+        checkpoint_available = (_job_run_dir(job) / "weights" / "last.pt").is_file()
+        if job.progress.get("resume_available") is not checkpoint_available:
+            job.progress = {**job.progress, "resume_available": checkpoint_available}
+            training_job_store.upsert(job)
+        return job
+    if job.status in {"pending", "running"} and (job.execution_backend == "celery" or job.celery_task_id):
+        return _reconcile_terminal_celery_state(job)
     if job.status != "running":
         return job
-    if job.execution_backend == "celery" or job.celery_task_id:
-        return job
-    if trainer_runner.is_job_active(job.job_id):
-        return job
-
     started = _parse_started_at(job)
-    elapsed_ms = 0 if started is None else int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+    elapsed_ms = 0 if started is None else int((now_beijing() - started).total_seconds() * 1000)
 
     run_dir = _job_run_dir(job)
     metrics, last_epoch = trainer_runner._extract_metrics_from_results_csv(run_dir / "results.csv")  # noqa: SLF001
@@ -138,7 +341,7 @@ def reconcile_job(job: TrainingJob) -> TrainingJob:
     expected_epochs = int(job.hyper_params.epochs)
 
     job.elapsed_ms = max(job.elapsed_ms, elapsed_ms)
-    job.finished_at = datetime.now(timezone.utc).isoformat()
+    job.finished_at = now_iso()
 
     if best_pt.exists() and last_epoch is not None and last_epoch >= expected_epochs:
         weights_path = _job_weights_path(job)
@@ -161,7 +364,14 @@ def reconcile_job(job: TrainingJob) -> TrainingJob:
             f"{progress}. Submit a new job to resume training."
         )
         job.error_message = job.error
-        job.progress = {"stage": "failed", "epoch": last_epoch or 0, "epochs": expected_epochs}
+        checkpoint = run_dir / "weights" / "last.pt"
+        job.progress = {
+            "stage": "failed",
+            "epoch": last_epoch or 0,
+            "current_epoch": last_epoch or 0,
+            "epochs": expected_epochs,
+            "resume_available": checkpoint.is_file(),
+        }
         if metrics:
             job.result_metrics = metrics
         _append_reconcile_log(job, f"reconciled stale running job as failed: {job.error}")
@@ -171,13 +381,17 @@ def reconcile_job(job: TrainingJob) -> TrainingJob:
 
 
 def reconcile_running_jobs() -> list[TrainingJob]:
-    jobs = training_job_store.list(lambda item: item.status == "running")
+    # Queued tasks can also become terminal before the worker's initial
+    # ``running`` write (for example, import/configuration errors).
+    jobs = training_job_store.list(lambda item: item.status in {"pending", "running"})
     return [reconcile_job(job) for job in jobs]
 
 
 def submit_job(
     req: SubmitTrainingRequest,
     runner: Callable[[TrainingJob, Callable[[TrainingJob], None]], Any] | None = None,
+    *,
+    queue_prevalidated: bool = False,
 ) -> TrainingJob:
     dv = dataset_version_store.get(req.dataset_id)
     if dv is None:
@@ -190,16 +404,33 @@ def submit_job(
             "select a separate training DatasetVersion"
         )
 
-    job_id = f"job_{req.task}_{_now_compact()}_{uuid.uuid4().hex[:8]}"
+    hyper_params = req.hyper_params or TrainingHyperParams()
+    allowed_weights = set(
+        load_training_decision_space().parameters["base_weights"].values
+    )
+    if hyper_params.base_weights not in allowed_weights:
+        raise ValueError(
+            "base_weights is not in the approved YOLO allowlist: "
+            f"{hyper_params.base_weights}"
+        )
+    if req.task is not None and req.task != dv.task:
+        raise ValueError(
+            f"training task must match dataset task: request={req.task}, dataset={dv.task}"
+        )
+    task = dv.task
+    model_name = req.model_name or f"{Path(hyper_params.base_weights).stem}_{task}"
+    if runner is None:
+        trainer_runner.validate_training_device(hyper_params.device)
+
+    job_id = f"job_{task}_{_now_compact()}_{uuid.uuid4().hex[:8]}"
     job = TrainingJob(
         job_id=job_id,
         dataset_id=req.dataset_id,
-        task=req.task,
-        model_name=req.model_name,
-        hyper_params=req.hyper_params or TrainingHyperParams(),
-        dry_run=req.dry_run,
+        task=task,
+        model_name=model_name,
+        hyper_params=hyper_params,
         notes=req.notes,
-        progress={"stage": "pending", "epoch": 0, "epochs": (req.hyper_params or TrainingHyperParams()).epochs},
+        progress={"stage": "pending", "epoch": 0, "epochs": hyper_params.epochs},
     )
     _persist(job)
 
@@ -207,9 +438,7 @@ def submit_job(
         runner(job, _persist)
         return job
 
-    if not training_queue_available():
-        if settings.trainer_local_fallback and req.dry_run:
-            return _start_local_fallback(job, "celery broker unavailable")
+    if not queue_prevalidated and not training_queue_available():
         job.status = "failed"
         job.error = (
             "Persistent trainer queue is unavailable. Real YOLO training is not started in a "
@@ -217,31 +446,37 @@ def submit_job(
             "Start Redis and a Celery worker consuming the trainer queue, then submit a new job."
         )
         job.error_message = job.error
-        job.finished_at = datetime.now(timezone.utc).isoformat()
+        job.finished_at = now_iso()
         job.progress = {"stage": "failed", "epoch": 0, "epochs": job.hyper_params.epochs}
         _persist(job)
         raise RuntimeError(job.error)
 
     # Persist queue ownership before dispatch so API polling cannot reconcile a
     # worker-owned job as a lost local thread during the enqueue/startup race.
+    # The task id must also be persisted *before* publish: a fast worker can
+    # otherwise finish and write ``succeeded`` before this process performs its
+    # post-dispatch write, which used to regress the row back to ``pending``.
+    task_id = _new_training_task_id()
     job.execution_backend = "celery"
+    job.celery_task_id = task_id
     job.progress = {**job.progress, "stage": "queued", "execution_backend": "celery"}
     _persist(job)
     try:
-        async_result = dispatch_training_task(job.job_id)
+        async_result = dispatch_training_task(job.job_id, task_id=task_id)
+        returned_task_id = getattr(async_result, "id", task_id)
+        if returned_task_id != task_id:
+            raise RuntimeError(
+                f"Celery returned an unexpected task id: expected={task_id}, actual={returned_task_id}"
+            )
     except Exception as exc:
-        if settings.trainer_local_fallback and req.dry_run:
-            return _start_local_fallback(job, f"celery enqueue failed: {exc.__class__.__name__}: {exc}")
         job.status = "failed"
         job.error = f"{exc.__class__.__name__}: {exc}"
         job.error_message = job.error
-        job.finished_at = datetime.now(timezone.utc).isoformat()
+        job.finished_at = now_iso()
         job.progress = {"stage": "failed", "epoch": 0, "epochs": job.hyper_params.epochs}
         _persist(job)
         raise RuntimeError(f"failed to enqueue training task: {exc}") from exc
 
-    job.celery_task_id = getattr(async_result, "id", None)
-    _persist(job)
     return job
 
 
@@ -249,38 +484,60 @@ def resume_job(job_id: str) -> TrainingJob:
     job = training_job_store.get(job_id)
     if job is None:
         raise ValueError(f"training_job not found: {job_id}")
-    if job.status != "failed":
-        raise ValueError(f"only failed jobs can be resumed; got status={job.status}")
+    if job.status not in {"failed", "cancelled"}:
+        raise ValueError(f"only failed or cancelled jobs can be resumed; got status={job.status}")
     checkpoint = _job_run_dir(job) / "weights" / "last.pt"
     if not checkpoint.exists():
         raise ValueError(f"resume checkpoint not found: {checkpoint}")
     if not training_queue_available():
         raise RuntimeError("Persistent trainer queue is unavailable; start the Celery trainer worker before resuming")
 
+    checkpoint_metrics, completed_epochs = trainer_runner._extract_metrics_from_results_csv(  # noqa: SLF001
+        _job_run_dir(job) / "results.csv"
+    )
+    if checkpoint_metrics:
+        job.result_metrics = checkpoint_metrics
+    resume_epoch = max(
+        int(job.progress.get("epoch", 0) or 0),
+        completed_epochs or 0,
+    )
+    task_id = _new_training_task_id()
     job.status = "pending"
     job.error = None
     job.error_message = None
     job.finished_at = None
     job.execution_backend = "celery"
+    job.celery_task_id = task_id
     job.progress = {
         **job.progress,
         "stage": "queued_resume",
+        "epoch": resume_epoch,
+        "current_epoch": resume_epoch,
         "resume_from": str(checkpoint.resolve()),
         "execution_backend": "celery",
+        "resume_available": True,
     }
     _append_reconcile_log(job, f"queued resume from {checkpoint.resolve()}")
     _persist(job)
     try:
-        async_result = dispatch_training_task(job.job_id)
+        async_result = dispatch_training_task(job.job_id, task_id=task_id)
+        returned_task_id = getattr(async_result, "id", task_id)
+        if returned_task_id != task_id:
+            raise RuntimeError(
+                f"Celery returned an unexpected task id: expected={task_id}, actual={returned_task_id}"
+            )
     except Exception as exc:
         job.status = "failed"
         job.error = f"failed to enqueue resume: {exc.__class__.__name__}: {exc}"
         job.error_message = job.error
-        job.finished_at = datetime.now(timezone.utc).isoformat()
+        job.finished_at = now_iso()
+        job.progress = {
+            **job.progress,
+            "stage": "failed",
+            "resume_available": checkpoint.is_file(),
+        }
         _persist(job)
         raise RuntimeError(job.error) from exc
-    job.celery_task_id = getattr(async_result, "id", None)
-    _persist(job)
     return job
 
 
@@ -304,14 +561,19 @@ def promote_job(
     *,
     base_version_id: str | None = None,
 ) -> ModelVersion:
+    if stage == "production":
+        raise ValueError(
+            "production transition requires an allowed model-eval report; "
+            "register the job in staging, run the release gate, then apply that report"
+        )
+    if stage not in {"dev", "staging"}:
+        raise ValueError("a training artifact can only be registered as dev or staging")
     job = training_job_store.get(job_id)
     if job is None:
         raise ValueError(f"training_job not found: {job_id}")
     job = reconcile_job(job)
     if job.status != "succeeded":
         raise ValueError(f"only succeeded jobs can be promoted; got status={job.status}")
-    if job.dry_run:
-        raise ValueError("dry-run weights are synthetic test artifacts and cannot be registered as a model version")
     if job.promoted_version_id:
         existing = model_version_store.get(job.promoted_version_id)
         if existing is not None:
@@ -321,7 +583,7 @@ def promote_job(
     dv = dataset_version_store.get(job.dataset_id)
     dataset_size = dv.sample_count if dv else 0
 
-    version_id = f"v_{job.task}_{_now_compact()}"
+    version_id = f"v_{job.task}_{_now_compact()}_{uuid.uuid4().hex[:8]}"
     version = ModelVersion(
         version_id=version_id,
         model_name=job.model_name,
@@ -337,7 +599,7 @@ def promote_job(
                 f"weights_path={job.weights_path} "
                 f"artifact_uri={job.artifact_uri} "
                 f"metrics_path={job.metrics_path} "
-                f"job_id={job.job_id} dry_run={job.dry_run}"
+                f"job_id={job.job_id}"
             ),
         ),
         description=job.notes or f"trained on {job.dataset_id} via job {job.job_id}",
@@ -355,8 +617,10 @@ def tail_log(job_id: str, max_lines: int = 200) -> list[str]:
     if job is None or not job.log_path:
         return []
     job = reconcile_job(job)
-    p = Path(job.log_path)
-    if not p.exists():
+    p = _managed_training_path(job.log_path)
+    if p is None or not p.exists():
         return []
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    return lines[-max_lines:]
+    # Training logs can grow for days. Read only the requested tail instead of
+    # materialising the entire file on every polling request.
+    with p.open("r", encoding="utf-8", errors="replace") as stream:
+        return list(deque((line.rstrip("\r\n") for line in stream), maxlen=max_lines))

@@ -1,7 +1,42 @@
-export type PageKey = "dashboard" | "training-agent" | "trainer" | "eval-report";
+export type PageKey =
+  | "dashboard"
+  | "agent-run"
+  | "experiments"
+  | "benchmarks"
+  | "trainer"
+  | "eval-report";
+
+export type NavigationGroup = {
+  label: string;
+  items: Array<{ key: PageKey; label: string }>;
+};
+
+export const NAVIGATION_GROUPS: NavigationGroup[] = [
+  { label: "运营中心", items: [{ key: "dashboard", label: "系统总览" }] },
+  {
+    label: "自主实验",
+    items: [
+      { key: "agent-run", label: "运行中心" },
+      { key: "experiments", label: "实验记录" },
+      { key: "benchmarks", label: "对照验证" },
+    ],
+  },
+  {
+    label: "训练与交付",
+    items: [
+      { key: "trainer", label: "训练任务" },
+      { key: "eval-report", label: "评估与发布" },
+    ],
+  },
+];
+
+export const PAGE_KEYS = NAVIGATION_GROUPS.flatMap((group) => group.items.map((item) => item.key));
+
 export const PAGE_TITLES: Record<PageKey, { title: string; subtitle: string }> = {
-  dashboard: { title: "训练运营总览", subtitle: "自主训练、系统资源、指标与风险状态" },
-  "training-agent": { title: "训练 Agent", subtitle: "受约束地决策数据集、模型和参数并执行 YOLO 训练" },
-  trainer: { title: "模型与权重", subtitle: "追踪训练任务、权重产物和模型版本" },
-  "eval-report": { title: "评估与发布", subtitle: "锁定 holdout 对比、错误分析和发布门禁" },
+  dashboard: { title: "系统总览", subtitle: "训练运营、服务健康、量化指标与风险状态" },
+  "agent-run": { title: "自主训练", subtitle: "设置目标和成本上限，查看系统如何决策并完成训练" },
+  experiments: { title: "实验记录", subtitle: "回看每次决策、训练结果、模型权重和执行记录" },
+  benchmarks: { title: "对照验证", subtitle: "在相同条件下比较自主方案、固定方案和自动调优方案" },
+  trainer: { title: "训练任务", subtitle: "管理训练进度、日志、断点恢复和模型产物" },
+  "eval-report": { title: "评估与发布", subtitle: "比较候选模型，查看独立测试结果并决定是否发布" },
 };

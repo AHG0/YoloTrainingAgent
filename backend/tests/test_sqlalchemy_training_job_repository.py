@@ -9,7 +9,6 @@ def test_sqlalchemy_training_job_repository_upserts_and_updates_status() -> None
     job = TrainingJob(
         job_id="job_sqlalchemy_001",
         dataset_id="ds_unit",
-        dry_run=True,
         hyper_params=TrainingHyperParams(epochs=1),
     )
 

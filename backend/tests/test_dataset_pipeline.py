@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.app.api.routes import datasets as datasets_route
 from backend.app.main import app
 from backend.app.models.autolabel import (
     AutoLabelSample,
@@ -16,19 +17,17 @@ from backend.app.models.autolabel import (
     ReviewRecord,
 )
 from backend.app.models.dataset import DatasetSplit, DatasetVersion
+from backend.app.services.datasets import dataset_service as ds_module
 from backend.app.services.datasets.dataset_service import (
     SnapshotRequest,
     _stable_bucket,
-    snapshot_dataset,
     export_dataset,
+    snapshot_dataset,
 )
 from backend.app.services.exporters import export_dataset_to_yolo
 from backend.app.stores.autolabel_store import AutoLabelSampleStore
 from backend.app.stores.dataset_version_store import DatasetVersionStore
 from backend.app.stores.review_store import ReviewStore
-from backend.app.services.datasets import dataset_service as ds_module
-from backend.app.api.routes import datasets as datasets_route
-from backend.app.stores import autolabel_store, dataset_version_store as dv_store_module, review_store as rv_store_module
 
 
 def _write_image(project_root: Path, sample_id: str) -> Path:
@@ -66,6 +65,47 @@ def test_external_yolo_api_forwards_holdout_semantics(monkeypatch: pytest.Monkey
     assert response.status_code == 200
     assert captured[0].purpose == "holdout"
     assert captured[0].is_holdout_locked is True
+
+
+def test_external_yolo_api_redacts_blind_release_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    blind = DatasetVersion(
+        dataset_id="release_blind",
+        task="water_leak",
+        source_type="external_yolo",
+        purpose="holdout",
+        source_uri="D:/secret/release",
+        data_yaml_path="D:/secret/release/data.yaml",
+        sample_count=10,
+        classes=["water_leak"],
+        is_holdout_locked=True,
+        evaluation_role="release",
+        blind=True,
+        notes="secret provenance",
+    )
+    monkeypatch.setattr(
+        datasets_route,
+        "register_external_yolo_dataset",
+        lambda _request: blind,
+    )
+
+    response = TestClient(app).post(
+        "/api/datasets/external-yolo",
+        json={
+            "dataset_id": blind.dataset_id,
+            "task": blind.task,
+            "data_yaml_path": blind.data_yaml_path,
+            "purpose": "holdout",
+            "evaluation_role": "release",
+            "is_holdout_locked": True,
+            "blind": True,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["source_uri"] is None
+    assert payload["data_yaml_path"] is None
+    assert payload["notes"] == "Blind release holdout; sample paths and identifiers are hidden."
 
 
 def _make_sample(
@@ -405,13 +445,14 @@ def test_datasets_export_yolo_route(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     versions_store.upsert(dv)
     monkeypatch.setattr(datasets_route, "dataset_version_store", versions_store)
+    monkeypatch.setattr(datasets_route, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(ds_module, "dataset_version_store", versions_store)
     monkeypatch.setattr(ds_module, "autolabel_sample_store", AutoLabelSampleStore(directory=tmp_path / "samples"))
 
     client = TestClient(app)
     response = client.post(
         "/api/datasets/ds_route/export-yolo",
-        json={"export_root": str(tmp_path / "exports")},
+        json={"export_root": str(tmp_path / "data" / "agent_shared" / "dataset_exports")},
     )
 
     assert response.status_code == 200

@@ -3,6 +3,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from backend.app.core.config import PROJECT_ROOT
 from backend.app.models.alarm import Alarm
 
 
@@ -67,4 +68,7 @@ class AlarmStore:
         return alarm
 
 
-alarm_store = AlarmStore(Path("data/sample_alarms.json"), Path("data/imported_alarms.json"))
+alarm_store = AlarmStore(
+    PROJECT_ROOT / "data" / "sample_alarms.json",
+    PROJECT_ROOT / "data" / "imported_alarms.json",
+)

@@ -82,7 +82,8 @@
   gap: 8px;
 }
 
-.card__title-text strong {
+.card__title-text strong,
+.card__heading {
   display: block;
   color: var(--ink-900);
   font-size: var(--fs-lead);
@@ -254,6 +255,56 @@
   display: flex;
   gap: 8px;
   font-size: var(--fs-body);
+}
+
+.page-error {
+  align-items: flex-start;
+  background: var(--surface);
+  border: 1px solid var(--danger-100);
+  border-radius: var(--r-lg);
+  color: var(--danger-700);
+  display: flex;
+  gap: var(--s-3);
+  margin: var(--s-2) auto;
+  max-width: 720px;
+  padding: var(--s-5);
+}
+
+.page-error__content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--s-1);
+  min-width: 0;
+}
+
+.page-error__content strong {
+  color: var(--ink-900);
+  font-size: var(--fs-lead);
+}
+
+.page-error__content span {
+  color: var(--ink-500);
+}
+
+.page-error__detail {
+  background: var(--danger-50);
+  border-radius: var(--r-sm);
+  margin-top: var(--s-2);
+  overflow-wrap: anywhere;
+  padding: var(--s-2);
+  white-space: pre-wrap;
+}
+
+@media (max-width: 640px) {
+  .page-error {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .page-error > .btn {
+    justify-content: center;
+  }
 }
 
 .spinner {
@@ -1217,19 +1268,21 @@
 }
 
 .training-run-workbench {
-  align-items: start;
+  align-items: stretch;
   display: grid;
   flex: 1;
   gap: 10px;
   grid-template-columns: clamp(310px, 24vw, 390px) minmax(0, 1fr);
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
   width: 100%;
 }
 
 .training-run-config,
 .training-run-main {
   height: 100%;
+  min-height: 0;
   min-width: 0;
 }
 
@@ -1243,13 +1296,21 @@
   top: 0;
 }
 
-.training-run-config .card__body {
-  max-height: calc(100vh - 138px);
+.training-run-config .card__body,
+.training-run-main > .card > .card__body {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
 }
 
-.training-run-main > .card > .card__body {
-  min-height: calc(100vh - 206px);
+.training-equal-card-row > .ant-col {
+  display: flex;
+  min-width: 0;
+}
+
+.training-equal-card-row > .ant-col > .card {
+  height: 100%;
+  width: 100%;
 }
 
 .training-run-config .ant-collapse-header {
@@ -1376,6 +1437,7 @@
 .training-node.is-running .training-node__rail span { border-color: var(--brand-500); color: var(--brand-700); }
 .training-node.is-done .training-node__rail span { background: var(--ok-500); border-color: var(--ok-500); color: white; }
 .training-node.is-failed .training-node__rail span { background: var(--danger-500); border-color: var(--danger-500); color: white; }
+.training-node.is-skipped .training-node__rail span { background: var(--surface-muted); border-color: var(--ink-200); color: var(--ink-400); }
 
 .training-node__content {
   min-width: 0;
@@ -1395,8 +1457,9 @@
   margin-bottom: 8px;
 }
 
-.training-node__job .ant-progress { flex: 1; margin: 0; }
-.training-node__job > span { color: var(--ink-400); font-size: 11px; }
+.training-node__job { flex-wrap: wrap; }
+.training-node__job .ant-progress { flex: 1 1 240px; margin: 0; min-width: 160px; }
+.training-node__job > span { color: var(--ink-400); font-size: 11px; overflow-wrap: anywhere; }
 
 .training-node__expand {
   display: flex;
@@ -1482,6 +1545,34 @@
   margin-bottom: 12px;
 }
 
+.training-config-mode {
+  margin-bottom: 12px;
+}
+
+.training-quick-settings {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+}
+
+.training-config-collapse--quick .ant-collapse-item:not(:first-child) {
+  display: none;
+}
+
+.training-cost-preview {
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  color: var(--ink-500);
+  background: var(--surface-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .training-agent-toggle-row {
   display: grid;
   gap: var(--s-3);
@@ -1544,6 +1635,33 @@
   text-overflow: ellipsis;
 }
 
+.training-node__tool > div > strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.training-node__tool > div > .ant-tag {
+  flex: 0 0 auto;
+}
+
+.training-decision-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.training-decision-fact span {
+  color: var(--ink-500);
+  font-size: 13px;
+}
+
+.training-decision-fact strong {
+  color: var(--ink-900);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
 .training-agent-section-title {
   align-items: center;
   color: var(--ink-700);
@@ -1586,19 +1704,57 @@
   overflow: auto;
 }
 
-.training-agent-history .ant-list-item {
+.training-agent-history__item {
+  align-items: flex-start;
+  background: transparent;
   border: 1px solid transparent;
   border-radius: var(--r-md);
+  color: inherit;
   cursor: pointer;
+  display: flex;
+  font: inherit;
+  gap: 12px;
   margin-bottom: 6px;
   padding: 10px;
+  text-align: left;
   transition: background 150ms ease, border-color 150ms ease;
+  width: 100%;
 }
 
-.training-agent-history .ant-list-item:hover,
-.training-agent-history .ant-list-item.is-selected {
+.training-agent-history__item:hover,
+.training-agent-history__item.is-selected {
   background: var(--brand-50);
   border-color: var(--brand-100);
+}
+
+.training-agent-history__item:focus-visible {
+  border-color: var(--brand-500);
+  box-shadow: 0 0 0 2px var(--brand-100);
+  outline: none;
+}
+
+.training-agent-history__status {
+  display: inline-flex;
+  padding-top: 3px;
+}
+
+.training-agent-history__content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.training-agent-history__title {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.training-benchmark-alert {
+  margin-bottom: 12px;
 }
 
 .training-agent-artifacts {
@@ -1654,6 +1810,12 @@
     gap: var(--s-3);
   }
 
+  .training-agent-switcher > .ant-segmented {
+    max-width: 100%;
+    overflow-x: auto;
+    width: 100%;
+  }
+
   .training-agent-plan-grid,
   .training-agent-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1673,14 +1835,30 @@
 @media (max-width: 820px) {
   .training-run-workbench {
     grid-template-columns: 1fr;
+    overflow: visible;
   }
 
-  .training-run-config {
+  .training-run-config,
+  .training-run-main,
+  .training-run-config > .card,
+  .training-run-main > .card {
+    height: auto;
     position: static;
   }
 
-  .training-run-config .card__body {
-    max-height: none;
+  .training-run-config .card__body,
+  .training-run-main > .card > .card__body {
+    overflow: visible;
+  }
+
+  .training-run-main > .card > .card__header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .training-run-main > .card > .card__header .card__actions,
+  .training-run-main > .card > .card__header .ant-space {
+    width: 100%;
   }
 }
 

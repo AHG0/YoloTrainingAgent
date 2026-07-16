@@ -6,13 +6,19 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.app.api.routes import training_agent as training_agent_route
 from backend.app.main import app
 from backend.app.models.dataset import DatasetSplit, DatasetVersion
 from backend.app.models.experiment import ExperimentBudget, ExperimentRecord
 from backend.app.models.training import TrainingHyperParams, TrainingJob
 from backend.app.models.training_agent import TrainingAgentConstraints, TrainingAgentRequest, TrainingAgentRun
-from backend.app.services.agents import training_agent
-from backend.app.services.agents.training_agent import analyze_training_job, build_training_plan, run_training_agent
+from backend.app.services.agents import event_stream, training_agent
+from backend.app.services.agents.training_agent import (
+    analyze_training_job,
+    build_training_plan,
+    run_training_agent,
+)
+from backend.app.tasks.training_tasks import execute_training_agent_task
 
 
 @pytest.fixture(autouse=True)
@@ -55,6 +61,130 @@ def test_agent_selects_best_dataset_and_clamps_parameters(monkeypatch):
     assert any(call.tool == "select_dataset" for call in calls)
 
 
+def test_compact_planner_context_preserves_structured_experiment_memory():
+    context = training_agent._compact_discovery_context({
+        "list_training_history": {
+            "match_scope": "exact_task_and_dataset_lineage",
+            "total_experiments": 4,
+            "best_baseline_experiment_id": "exp_best",
+            "parameter_effects": [{"parameter": "epochs", "average_metric_delta": 0.04}],
+            "failure_reasons": [{"category": "infrastructure", "count": 2}],
+            "experiments": [{
+                "experiment_id": "exp_latest", "status": "succeeded", "decision": "keep",
+                "changed_fields": ["epochs"], "metric_delta": 0.04, "metrics": {"map50_95": 0.4},
+                "hyper_params": {"epochs": 30}, "stop_reason": None,
+            }],
+        },
+    })
+
+    history = context["history"]
+    assert history["match_scope"] == "exact_task_and_dataset_lineage"
+    assert history["parameter_effects"][0]["average_metric_delta"] == 0.04
+    assert history["failure_reasons"][0]["category"] == "infrastructure"
+    assert history["experiments"][0]["changed_fields"] == ["epochs"]
+
+
+def test_history_reranker_exploits_best_same_budget_configuration():
+    request = TrainingAgentRequest(
+        task="water_leak",
+        benchmark_id="benchmark_test",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=8),
+    )
+    proposal = {
+        "dataset_id": "dataset",
+        "base_weights": "yolo11n.pt",
+        "epochs": 2,
+        "imgsz": 320,
+        "batch": 8,
+        "lr0": 0.02,
+        "patience": 2,
+        "rationale": "LLM proposal",
+    }
+    history = {
+        "top_configurations": [
+            {
+                "hyper_params": {
+                    "base_weights": "yolo11s.pt", "epochs": 2, "imgsz": 640,
+                    "batch": 8, "lr0": 0.016, "patience": 1, "extra": {},
+                },
+                "observations": 2,
+                "mean_metric": 0.56,
+                "confidence_adjusted_metric": 0.53,
+                "experiment_ids": ["exp_best_1", "exp_best_2"],
+            },
+            {
+                "hyper_params": {
+                    "base_weights": "yolo11n.pt", "epochs": 2, "imgsz": 320,
+                    "batch": 8, "lr0": 0.01, "patience": 2, "extra": {},
+                },
+                "observations": 3,
+                "mean_metric": 0.39,
+                "confidence_adjusted_metric": 0.38,
+                "experiment_ids": ["exp_fixed"],
+            },
+        ],
+    }
+
+    selected, audit = training_agent._history_guided_candidate(request, proposal, history)
+
+    assert audit["applied"] is True
+    assert audit["mode"] == "same_budget_exploitation"
+    assert selected["base_weights"] == "yolo11s.pt"
+    assert selected["imgsz"] == 640
+    assert selected["lr0"] == pytest.approx(0.016)
+    assert audit["evidence_experiment_ids"] == ["exp_best_1", "exp_best_2"]
+
+
+def test_history_reranker_guards_cold_start_learning_rate_boundary():
+    request = TrainingAgentRequest(
+        task="water_leak",
+        benchmark_id="benchmark_cold",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=8),
+    )
+    proposal = {
+        "dataset_id": "dataset", "base_weights": "yolo11n.pt", "epochs": 2,
+        "imgsz": 320, "batch": 8, "lr0": 0.02, "patience": 2,
+        "rationale": "boundary proposal",
+    }
+
+    selected, audit = training_agent._history_guided_candidate(request, proposal, {"top_configurations": []})
+
+    assert audit["applied"] is True
+    assert audit["mode"] == "cold_start_boundary_guard"
+    assert selected["lr0"] == pytest.approx(0.01)
+
+
+def test_history_reranker_uses_cost_efficiency_when_objective_requests_it():
+    request = TrainingAgentRequest(
+        task="water_leak",
+        objective="maximize GPU-hour efficiency without changing the two epoch budget",
+        benchmark_id="benchmark_cost",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=8),
+    )
+    proposal = {
+        "dataset_id": "dataset", "base_weights": "yolo11s.pt", "epochs": 2,
+        "imgsz": 640, "batch": 8, "lr0": 0.016, "patience": 1, "rationale": "quality",
+    }
+    history = {"top_configurations": [
+        {
+            "hyper_params": {"base_weights": "yolo11s.pt", "epochs": 2, "imgsz": 640, "batch": 8, "lr0": 0.016, "patience": 1},
+            "observations": 3, "mean_metric": 0.48, "confidence_adjusted_metric": 0.45,
+            "metric_per_gpu_hour": 6.3, "experiment_ids": ["exp_quality"],
+        },
+        {
+            "hyper_params": {"base_weights": "yolo11n.pt", "epochs": 2, "imgsz": 320, "batch": 8, "lr0": 0.01, "patience": 2},
+            "observations": 3, "mean_metric": 0.39, "confidence_adjusted_metric": 0.37,
+            "metric_per_gpu_hour": 10.1, "experiment_ids": ["exp_efficient"],
+        },
+    ]}
+
+    selected, audit = training_agent._history_guided_candidate(request, proposal, history)
+
+    assert audit["objective_mode"] == "quality_per_gpu_hour"
+    assert audit["evidence_experiment_ids"] == ["exp_efficient"]
+    assert selected["base_weights"] == "yolo11n.pt"
+
+
 def test_agent_rejects_task_mismatch(monkeypatch):
     dataset = _dataset("wrong", task="person_detect")
     monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
@@ -71,7 +201,10 @@ def test_execute_exports_submits_and_analyzes(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
     monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
     monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": False})
-    experiment = type("Experiment", (), {"experiment_id": "exp_test", "job_id": None, "status": "planned"})()
+    experiment = type("Experiment", (), {
+        "experiment_id": "exp_test", "job_id": None, "status": "planned",
+        "evidence": {}, "updated_at": None,
+    })()
     monkeypatch.setattr(training_agent, "create_experiment", lambda *_args, **_kwargs: experiment)
     monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
     monkeypatch.setattr(training_agent, "complete_experiment", lambda item, job, metrics: item)
@@ -87,21 +220,22 @@ def test_execute_exports_submits_and_analyzes(monkeypatch, tmp_path: Path):
             dataset_id=req.dataset_id,
             task=req.task,
             status="succeeded",
-            dry_run=True,
             result_metrics={"metrics/mAP50(B)": 0.86, "metrics/precision(B)": 0.91, "metrics/recall(B)": 0.70},
         )
 
     monkeypatch.setattr(training_agent, "reconcile_job", lambda job: job)
     run = run_training_agent(
-        TrainingAgentRequest(task="water_leak", mode="execute", dry_run=True, use_llm_planner=False),
+        TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
         submitter=submit,
     )
 
-    assert run.status == "completed"
+    assert run.status == "submitted"
     assert run.job_id == "job_agent_test"
     assert run.analysis is not None
     assert run.analysis.normalized_metrics["map50"] == 0.86
     assert any("recall trails precision" in risk for risk in run.analysis.risks)
+    assert experiment.status == "evaluating"
+    assert experiment.evidence["holdout_evaluation_status"] == "pending"
     assert [call.tool for call in run.tool_calls][-2:] == ["export_yolo_dataset", "submit_yolo_training"]
 
 
@@ -158,10 +292,18 @@ def test_analysis_treats_cancelled_job_as_terminal(monkeypatch):
 
 
 def test_plan_endpoint(monkeypatch):
-    dataset = _dataset("api_ds")
-    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
-    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
-    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": False})
+    from backend.app.tasks import training_tasks
+
+    queued: list[tuple[list[object], str]] = []
+
+    class Task:
+        id = "plan-task"
+
+    monkeypatch.setattr(
+        training_tasks.run_training_agent_task,
+        "apply_async",
+        lambda *, args, task_id: queued.append((args, task_id)) or Task(),
+    )
 
     response = TestClient(app).post(
         "/api/training-agent/runs",
@@ -170,9 +312,9 @@ def test_plan_endpoint(monkeypatch):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["status"] == "planned"
-    assert payload["plan"]["dataset"]["dataset_id"] == "api_ds"
-    assert payload["plan"]["hyper_params"]["epochs"] == 25
+    assert payload["status"] == "planning"
+    assert payload["planning_task_id"]
+    assert queued and queued[0][0][0] == payload["run_id"]
 
 
 def test_plan_stream_emits_stages_and_result(monkeypatch):
@@ -180,6 +322,33 @@ def test_plan_stream_emits_stages_and_result(monkeypatch):
     monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
     monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
     monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": False})
+
+    class MemoryBroker:
+        def __init__(self) -> None:
+            self.events: dict[str, list[dict]] = {}
+
+        def publish(self, run_id: str, event: str, data: dict) -> None:
+            self.events.setdefault(run_id, []).append({"event": event, "data": data})
+
+        def read(self, run_id: str, cursor: int):
+            rows = self.events.get(run_id, [])[cursor:]
+            return rows, cursor + len(rows)
+
+    broker = MemoryBroker()
+
+    def enqueue(payload: TrainingAgentRequest) -> TrainingAgentRun:
+        run_id = "train_agent_stream_test"
+        run = run_training_agent(
+            payload,
+            run_id=run_id,
+            on_event=lambda event, data: broker.publish(run_id, event, data),
+        )
+        broker.publish(run_id, "result", run.model_dump(mode="json"))
+        broker.publish(run_id, "end", {"run_id": run_id})
+        return run
+
+    monkeypatch.setattr(training_agent_route, "_enqueue_training_agent_run", enqueue)
+    monkeypatch.setattr(training_agent_route, "AgentEventBroker", lambda: broker)
 
     response = TestClient(app).post(
         "/api/training-agent/runs/stream",
@@ -190,6 +359,55 @@ def test_plan_stream_emits_stages_and_result(monkeypatch):
     assert "event: stage" in response.text
     assert "正在检查候选数据集" in response.text
     assert "event: result" in response.text
+
+
+def test_reserved_run_id_is_preserved_by_persistent_planner(monkeypatch):
+    dataset = _dataset("reserved_ds")
+    request = TrainingAgentRequest(task="water_leak", mode="plan", use_llm_planner=False)
+    reserved = TrainingAgentRun(
+        run_id="train_agent_reserved",
+        status="planning",
+        request=request,
+        planning_task_id="planning-task-1",
+    )
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda run_id: reserved if run_id == reserved.run_id else None)
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": False})
+
+    completed = run_training_agent(request, run_id=reserved.run_id)
+
+    assert completed.run_id == reserved.run_id
+    assert completed.planning_task_id == "planning-task-1"
+    assert completed.status == "planned"
+
+
+def test_persistent_planner_task_publishes_reconnectable_events(monkeypatch):
+    dataset = _dataset("worker_planner_ds")
+    request = TrainingAgentRequest(task="water_leak", mode="plan", use_llm_planner=False)
+    reserved = TrainingAgentRun(
+        run_id="train_agent_worker_planner",
+        status="planning",
+        request=request,
+        planning_task_id="planning-task-worker",
+    )
+    published: list[tuple[str, dict]] = []
+
+    class MemoryBroker:
+        def publish(self, _run_id: str, event: str, data: dict) -> None:
+            published.append((event, data))
+
+    monkeypatch.setattr(event_stream, "AgentEventBroker", MemoryBroker)
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda run_id: reserved if run_id == reserved.run_id else None)
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": False})
+
+    result = execute_training_agent_task(reserved.run_id, request.model_dump(mode="json"))
+
+    assert result["status"] == "planned"
+    assert any(event == "stage" for event, _data in published)
+    assert [event for event, _data in published][-2:] == ["result", "end"]
 
 
 def test_llm_planner_refines_valid_plan(monkeypatch):
@@ -257,9 +475,10 @@ def test_native_tool_agent_discovers_and_submits(monkeypatch):
         def invoke_tool_step(self, _messages, _tools):
             self.turn += 1
             if self.turn == 1:
-                return Message([
-                    {"id": "d1", "name": "list_dataset_versions", "args": {}},
-                    {"id": "r1", "name": "inspect_training_runtime", "args": {}},
+                    return Message([
+                        {"id": "d1", "name": "list_dataset_versions", "args": {}},
+                        {"id": "q1", "name": "inspect_dataset_quality", "args": {}},
+                        {"id": "r1", "name": "inspect_training_runtime", "args": {}},
                     {"id": "h1", "name": "list_training_history", "args": {}},
                 ])
             return Message([{"id": "s1", "name": "submit_yolo_training", "args": {
@@ -277,7 +496,7 @@ def test_native_tool_agent_discovers_and_submits(monkeypatch):
         return TrainingJob(job_id="native_job", dataset_id=req.dataset_id, status="pending")
 
     run = run_training_agent(
-        TrainingAgentRequest(task="water_leak", mode="execute", dry_run=True),
+        TrainingAgentRequest(task="water_leak", mode="execute"),
         submitter=submit,
         on_event=lambda event, payload: events.append((event, payload)),
     )
@@ -292,6 +511,95 @@ def test_native_tool_agent_discovers_and_submits(monkeypatch):
     assert "export_yolo_dataset" in successful
     assert any(event == "decision" for event, _ in events)
     assert any(event == "reasoning" and payload["node"] == "decision" for event, payload in events)
+
+
+def test_native_tool_agent_recovers_plain_text_without_repeating_discovery(monkeypatch):
+    dataset = _dataset("retry_ds", count=1600)
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
+    monkeypatch.setattr(training_agent.dataset_version_store, "root", lambda: Path("datasets.json"))
+    monkeypatch.setattr(training_agent.experiment_store, "root", lambda: Path("experiments.json"))
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True, "recommended_device": "0"})
+    monkeypatch.setattr(training_agent, "history_snapshot", lambda *_args: {"experiments": [], "best_baseline_experiment_id": None})
+
+    class Message:
+        def __init__(self, calls=None, content=""):
+            self.content = content
+            self.tool_calls = calls or []
+
+    class Planner:
+        turn = 0
+
+        def invoke_tool_step(self, _messages, _tools):
+            self.turn += 1
+            if self.turn == 1:
+                return Message(content="I should inspect the available evidence first.")
+            return Message([{"id": "final", "name": "finalize_training_plan", "args": {
+                "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt", "epochs": 20,
+                "imgsz": 640, "batch": 8, "lr0": 0.005, "patience": 8,
+                "rationale": "Use the available GPU and a small model for a bounded baseline.",
+            }}])
+
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Planner())
+
+    run = run_training_agent(TrainingAgentRequest(task="water_leak", mode="plan"))
+
+    assert run.status == "planned"
+    assert run.plan is not None and run.plan.dataset.dataset_id == dataset.dataset_id
+    protocol = next(call for call in run.tool_calls if call.tool == "training_agent_protocol")
+    recovery = next(call for call in run.tool_calls if call.tool == "training_agent_protocol_recovery")
+    assert protocol.outcome == "skipped"
+    assert protocol.result["native_tool_call"] is False
+    assert recovery.outcome == "skipped"
+    assert recovery.result["recovery"] == "mandatory_discovery"
+    assert [call.tool for call in run.tool_calls if call.tool in {"list_dataset_versions", "inspect_training_runtime", "list_training_history"}] == [
+        "list_dataset_versions", "inspect_training_runtime", "list_training_history",
+    ]
+
+
+def test_native_tool_agent_uses_read_only_and_json_protocol_recovery(monkeypatch):
+    dataset = _dataset("recovery_ds", count=1600)
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
+    monkeypatch.setattr(training_agent.dataset_version_store, "root", lambda: Path("datasets.json"))
+    monkeypatch.setattr(training_agent.experiment_store, "root", lambda: Path("experiments.json"))
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True, "recommended_device": "0"})
+    monkeypatch.setattr(training_agent, "history_snapshot", lambda *_args: {"experiments": [], "best_baseline_experiment_id": None})
+
+    class Message:
+        content = "plain text without a tool call"
+        tool_calls = []
+
+    class Invocation:
+        model_name = "qwen3:4b"
+        attempts = 1
+
+    class Planner:
+        def invoke_tool_step(self, _messages, _tools):
+            return Message()
+
+        def invoke_json(self, _system, _human, **kwargs):
+            proposal = {
+                "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt", "epochs": 20,
+                "imgsz": 640, "batch": 8, "lr0": 0.005, "patience": 8,
+                "rationale": "Fallback JSON remains an LLM decision and passes the same policy schema.",
+            }
+            kwargs["validator"](proposal)
+            return proposal, Invocation()
+
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Planner())
+
+    run = run_training_agent(TrainingAgentRequest(task="water_leak", mode="plan"))
+
+    assert run.status == "planned"
+    assert run.plan is not None and run.plan.hyper_params.epochs == 20
+    assert run.plan.planner == "ollama-constrained-recovery"
+    assert run.plan.planner_trace["recovery_kind"] == "validated_json"
+    successful = [call for call in run.tool_calls if call.outcome == "succeeded"]
+    assert sum(call.tool == "training_agent_protocol_recovery" and call.outcome == "skipped" for call in run.tool_calls) == 2
+    assert {call.tool for call in successful}.issuperset({
+        "list_dataset_versions", "inspect_training_runtime", "list_training_history", "finalize_training_plan",
+    })
 
 
 def test_final_plan_tool_summary_is_not_truncated():
@@ -338,6 +646,7 @@ def test_native_tool_agent_rejects_unapproved_weights_and_stops(monkeypatch):
             if self.calls == 1:
                 return Message([
                     {"id": "datasets", "name": "list_dataset_versions", "args": {"scope": "training_ready"}},
+                    {"id": "quality", "name": "inspect_dataset_quality", "args": {"scope": "training_candidates"}},
                     {"id": "runtime", "name": "inspect_training_runtime", "args": {"scope": "all"}},
                     {"id": "history", "name": "list_training_history", "args": {"scope": "same_task_and_dataset_lineage"}},
                 ])
@@ -381,7 +690,7 @@ def test_native_result_reviewer_uses_metrics_tool(monkeypatch):
 
     monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Reviewer())
     job = TrainingJob(
-        job_id="review_job", dataset_id="ds", status="succeeded", dry_run=False,
+        job_id="review_job", dataset_id="ds", status="succeeded",
         result_metrics={"metrics/mAP50(B)": 0.86, "metrics/precision(B)": 0.9, "metrics/recall(B)": 0.7},
     )
     analysis, calls = training_agent._review_training_result_with_tools(job)
@@ -413,13 +722,13 @@ def test_native_result_reviewer_retries_plain_text_response(monkeypatch):
             }}])
 
     monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Reviewer())
-    job = TrainingJob(job_id="retry_review", dataset_id="ds", status="succeeded", dry_run=False,
+    job = TrainingJob(job_id="retry_review", dataset_id="ds", status="succeeded",
                       result_metrics={"metrics/mAP50(B)": 0.86})
     analysis, calls = training_agent._review_training_result_with_tools(job)
 
     assert analysis.ready_for_review is True
     assert calls[0].tool == "result_reviewer_protocol"
-    assert calls[0].outcome == "failed"
+    assert calls[0].outcome == "skipped"
     assert [call.tool for call in calls[-2:]] == ["inspect_training_result", "finalize_training_analysis"]
 
 
@@ -430,7 +739,7 @@ def test_refresh_keeps_success_when_result_reviewer_protocol_fails(monkeypatch):
         job_id="review_fallback_job",
     )
     job = TrainingJob(
-        job_id="review_fallback_job", dataset_id="ds", status="succeeded", dry_run=False,
+        job_id="review_fallback_job", dataset_id="ds", status="succeeded",
         result_metrics={"metrics/mAP50(B)": 0.75}, weights_path="best.pt",
     )
     monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda _run_id: run)
@@ -444,7 +753,7 @@ def test_refresh_keeps_success_when_result_reviewer_protocol_fails(monkeypatch):
     assert refreshed.error is None
     assert refreshed.analysis is not None
     assert refreshed.analysis.normalized_metrics["map50"] == 0.75
-    assert any(call.tool == "native_result_review_loop" and call.outcome == "failed" for call in refreshed.tool_calls)
+    assert any(call.tool == "native_result_review_loop" and call.outcome == "skipped" for call in refreshed.tool_calls)
     assert any(call.tool == "deterministic_training_analysis" and call.outcome == "succeeded" for call in refreshed.tool_calls)
 
 
@@ -455,7 +764,7 @@ def test_refresh_queues_holdout_evaluation_after_successful_resume(monkeypatch):
         job_id="resumed_job", experiment_id="resumed_experiment",
     )
     job = TrainingJob(
-        job_id="resumed_job", dataset_id="ds", status="succeeded", dry_run=False,
+        job_id="resumed_job", dataset_id="ds", status="succeeded",
         result_metrics={"metrics/mAP50(B)": 0.82}, weights_path="best.pt",
     )
     experiment = ExperimentRecord(
@@ -481,6 +790,100 @@ def test_refresh_queues_holdout_evaluation_after_successful_resume(monkeypatch):
     assert queued == [job.job_id]
     assert experiment.status == "evaluating"
     assert experiment.evidence["holdout_evaluation_status"] == "queued"
+
+
+def test_separated_protocol_accepts_training_versions_internal_val() -> None:
+    development = DatasetVersion(
+        dataset_id="train_with_val",
+        task="water_leak",
+        source_type="external_yolo",
+        data_yaml_path="data.yaml",
+        sample_count=10,
+        classes=["leak"],
+    )
+    experiment = ExperimentRecord(
+        experiment_id="exp_internal_val",
+        run_id="run_internal_val",
+        task="water_leak",
+        dataset_id=development.dataset_id,
+        dataset_lineage_root=development.dataset_id,
+        holdout_dataset_id=development.dataset_id,
+        holdout_locked=True,
+        development_dataset_id=development.dataset_id,
+        release_holdout_dataset_id="release_blind",
+        evaluation_protocol="separated_v2",
+        hypothesis="evaluate versioned val",
+        hyper_params=TrainingHyperParams(epochs=2),
+    )
+
+    assert training_agent._evaluation_dataset_ready(experiment, development) is True
+
+
+def test_failed_evaluation_retry_reuses_existing_weights(monkeypatch, tmp_path) -> None:
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"weights")
+    request = TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False)
+    run = TrainingAgentRun(
+        run_id="retry_eval_run",
+        status="failed",
+        error="CUDA out of memory",
+        request=request,
+        job_id="retry_eval_job",
+        experiment_id="retry_eval_exp",
+    )
+    job = TrainingJob(
+        job_id=run.job_id,
+        dataset_id="train",
+        task="water_leak",
+        status="succeeded",
+        weights_path=str(weights),
+    )
+    experiment = ExperimentRecord(
+        experiment_id=run.experiment_id,
+        run_id=run.run_id,
+        campaign_id=request.campaign_id,
+        job_id=job.job_id,
+        task="water_leak",
+        dataset_id="train",
+        dataset_lineage_root="train",
+        holdout_dataset_id="train",
+        holdout_locked=True,
+        development_dataset_id="train",
+        release_holdout_dataset_id="release",
+        evaluation_protocol="separated_v2",
+        hypothesis="retry evaluation only",
+        hyper_params=TrainingHyperParams(epochs=2),
+        status="failed",
+        decision="stop",
+        stop_reason="CUDA out of memory",
+        evidence={
+            "holdout_evaluation_status": "failed",
+            "holdout_evaluation_error": "CUDA out of memory",
+        },
+    )
+    queued = []
+    class Task:
+        id = "retry-task"
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda _id: run)
+    monkeypatch.setattr(training_agent.training_agent_run_store, "upsert", lambda item: item)
+    monkeypatch.setattr(training_agent.training_job_store, "get", lambda _id: job)
+    monkeypatch.setattr(training_agent.experiment_store, "get", lambda _id: experiment)
+    monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
+    from backend.app.tasks import training_tasks
+    monkeypatch.setattr(
+        training_tasks.advance_training_campaign_task,
+        "delay",
+        lambda job_id: queued.append(job_id) or Task(),
+    )
+
+    retried = training_agent.retry_training_evaluation(run.run_id)
+
+    assert queued == [job.job_id]
+    assert retried.status == "submitted" and retried.error is None
+    assert experiment.status == "evaluating" and experiment.decision == "pending"
+    assert experiment.evidence["holdout_evaluation_retry_count"] == 1
+    assert experiment.evidence["campaign_advance_task_id"] == "retry-task"
+    assert any(call.tool == "retry_development_evaluation" for call in retried.tool_calls)
 
 
 def test_campaign_uses_holdout_metrics_and_launches_next_round_idempotently(monkeypatch, tmp_path):
@@ -520,7 +923,11 @@ def test_campaign_uses_holdout_metrics_and_launches_next_round_idempotently(monk
     monkeypatch.setattr(training_agent.training_job_store, "get", lambda _id: job)
     monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: holdout)
     monkeypatch.setattr(training_agent.experiment_store, "get", lambda _id: experiment)
-    monkeypatch.setattr(training_agent.experiment_store, "latest", lambda limit=500: [experiment])
+    monkeypatch.setattr(
+        training_agent.experiment_store,
+        "list",
+        lambda predicate=None: [item for item in [experiment] if predicate is None or predicate(item)],
+    )
     monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
     monkeypatch.setattr(training_agent.experiment_store, "root", lambda: tmp_path)
 
@@ -562,7 +969,11 @@ def test_campaign_stops_at_round_budget_without_launching(monkeypatch, tmp_path)
     monkeypatch.setattr(training_agent.training_job_store, "get", lambda _id: job)
     monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: holdout)
     monkeypatch.setattr(training_agent.experiment_store, "get", lambda _id: experiment)
-    monkeypatch.setattr(training_agent.experiment_store, "latest", lambda limit=500: [experiment])
+    monkeypatch.setattr(
+        training_agent.experiment_store,
+        "list",
+        lambda predicate=None: [item for item in [experiment] if predicate is None or predicate(item)],
+    )
     monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
     monkeypatch.setattr(training_agent.experiment_store, "root", lambda: tmp_path)
 
@@ -572,3 +983,208 @@ def test_campaign_stops_at_round_budget_without_launching(monkeypatch, tmp_path)
     )
 
     assert "round budget exhausted" in experiment.evidence["campaign_stop_reason"]
+
+
+def test_auto_protocol_reads_development_history_when_separated_ids_are_present(monkeypatch):
+    dataset = _dataset("train")
+    captured = {}
+
+    def snapshot(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return {"experiments": []}
+
+    monkeypatch.setattr(training_agent, "history_snapshot", snapshot)
+    request = TrainingAgentRequest(
+        task="water_leak",
+        evaluation_protocol="auto",
+        development_dataset_id="development",
+        release_holdout_dataset_id="release",
+    )
+
+    training_agent._history_for_request(request, dataset)
+
+    assert captured["kwargs"]["metric_source"] == "development_validation"
+    assert captured["kwargs"]["evaluation_dataset_id"] == "development"
+
+
+def test_supplied_optimizer_candidate_cannot_override_device_or_seed(monkeypatch):
+    dataset = _dataset("candidate_ds")
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True})
+    request = TrainingAgentRequest(
+        task="water_leak",
+        dataset_id=dataset.dataset_id,
+        use_llm_planner=False,
+        planner_strategy="optuna_tpe",
+        constraints=TrainingAgentConstraints(max_epochs=20, device="0", seed=7),
+        candidate_hyper_params=TrainingHyperParams(
+            base_weights="yolo11n.pt", epochs=10, imgsz=640, batch=4,
+            lr0=0.01, patience=5, device="cpu", seed=999,
+        ),
+    )
+
+    plan, _ = build_training_plan(request)
+
+    assert plan.hyper_params.device == "0"
+    assert plan.hyper_params.seed == 7
+
+
+def test_initial_plan_is_capped_by_total_campaign_epoch_budget(monkeypatch):
+    dataset = _dataset("budget_capped_ds")
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True})
+
+    plan, _ = build_training_plan(TrainingAgentRequest(
+        task="water_leak",
+        use_llm_planner=False,
+        constraints=TrainingAgentConstraints(max_epochs=100),
+        experiment_budget=ExperimentBudget(max_rounds=2, max_total_epochs=5),
+    ))
+
+    assert plan.hyper_params.epochs == 5
+    assert plan.hyper_params.patience <= 5
+
+
+def test_json_contract_mode_uses_one_llm_decision_without_native_tool_probe(monkeypatch):
+    dataset = _dataset("json_contract_ds")
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True})
+    monkeypatch.setattr(training_agent, "history_snapshot", lambda *_args, **_kwargs: {"experiments": []})
+
+    class Planner:
+        model_config = {"tool_call_mode": "json_contract"}
+        policy = {}
+        json_calls = 0
+
+        def invoke_tool_step(self, *_args, **_kwargs):
+            pytest.fail("json_contract capability mode must not probe native tool calling")
+
+        def invoke_json(self, _system, _human, **kwargs):
+            self.json_calls += 1
+            proposal = {
+                "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt",
+                "epochs": 10, "imgsz": 640, "batch": 4, "lr0": 0.01,
+                "patience": 5, "rationale": "bounded single-inference decision",
+            }
+            kwargs["validator"](proposal)
+            invocation = type("Invocation", (), {
+                "model_name": "qwen3:4b", "attempts": 1, "elapsed_ms": 12,
+            })()
+            return proposal, invocation
+
+    planner = Planner()
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: planner)
+
+    run = run_training_agent(TrainingAgentRequest(task="water_leak", mode="plan"))
+
+    assert run.status == "planned"
+    assert planner.json_calls == 1
+    assert run.plan is not None and run.plan.planner == "ollama-json-contract"
+    protocol = next(call for call in run.tool_calls if call.tool == "training_agent_protocol")
+    assert protocol.result["native_tool_call_attempted"] is False
+    assert [
+        call.tool for call in run.tool_calls
+        if call.tool in {"list_dataset_versions", "inspect_training_runtime", "list_training_history"}
+    ] == ["list_dataset_versions", "inspect_training_runtime", "list_training_history"]
+
+
+def test_json_contract_result_reviewer_uses_one_schema_call_without_native_probe(monkeypatch):
+    class Reviewer:
+        model_config = {"tool_call_mode": "json_contract"}
+        policy = {}
+        json_calls = 0
+
+        def invoke_tool_step(self, *_args, **_kwargs):
+            pytest.fail("json_contract reviewer must not probe native tool calling")
+
+        def invoke_json(self, _system, _human, **kwargs):
+            self.json_calls += 1
+            review = {
+                "headline": "Finite training metrics are ready for evaluation.",
+                "strengths": ["mAP50 is available"],
+                "risks": [],
+                "next_actions": ["evaluate on the development dataset"],
+                "ready_for_review": True,
+            }
+            kwargs["validator"](review)
+            invocation = type("Invocation", (), {
+                "model_name": "qwen3:4b", "attempts": 1, "elapsed_ms": 9,
+            })()
+            return review, invocation
+
+    reviewer = Reviewer()
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: reviewer)
+    job = TrainingJob(
+        job_id="json_review", dataset_id="train", status="succeeded",
+        result_metrics={"metrics/mAP50(B)": 0.7},
+    )
+
+    analysis, calls = training_agent._review_training_result_with_tools(job)
+
+    assert reviewer.json_calls == 1
+    assert analysis.ready_for_review is True
+    assert [call.tool for call in calls] == [
+        "result_reviewer_protocol", "inspect_training_result", "finalize_training_analysis",
+    ]
+    assert calls[0].result["native_tool_call_attempted"] is False
+
+
+def test_native_batch_executes_discovery_before_an_earlier_final_call(monkeypatch):
+    dataset = _dataset("unordered_ds")
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True})
+    monkeypatch.setattr(training_agent, "history_snapshot", lambda *_args, **_kwargs: {"experiments": []})
+
+    class Message:
+        content = ""
+        tool_calls = [
+            {"id": "final", "name": "finalize_training_plan", "args": {
+                "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt",
+                "epochs": 10, "imgsz": 640, "batch": 4, "lr0": 0.01,
+                "patience": 5, "rationale": "all calls returned in one unordered batch",
+            }},
+            {"id": "history", "name": "list_training_history", "args": {"scope": "same_task_and_dataset_lineage"}},
+            {"id": "quality", "name": "inspect_dataset_quality", "args": {"scope": "training_candidates"}},
+            {"id": "runtime", "name": "inspect_training_runtime", "args": {"scope": "all"}},
+            {"id": "datasets", "name": "list_dataset_versions", "args": {"scope": "training_ready"}},
+        ]
+
+    class Planner:
+        def invoke_tool_step(self, *_args, **_kwargs):
+            return Message()
+
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Planner())
+
+    run = run_training_agent(TrainingAgentRequest(task="water_leak", mode="plan"))
+
+    assert run.status == "planned"
+    tool_order = [call.tool for call in run.tool_calls]
+    assert tool_order.index("list_dataset_versions") < tool_order.index("finalize_training_plan")
+    assert tool_order.index("inspect_training_runtime") < tool_order.index("finalize_training_plan")
+    assert tool_order.index("list_training_history") < tool_order.index("finalize_training_plan")
+
+
+def test_first_comparable_experiment_is_reported_as_baseline_not_regression():
+    job = TrainingJob(job_id="baseline_job", dataset_id="train", status="succeeded")
+    analysis = training_agent.analyze_training_job(job)
+    experiment = ExperimentRecord(
+        experiment_id="baseline_exp", run_id="baseline_run", campaign_id="baseline_campaign",
+        job_id=job.job_id, task="water_leak", dataset_id="train", dataset_lineage_root="train",
+        holdout_dataset_id="development", holdout_locked=True,
+        development_dataset_id="development", release_holdout_dataset_id="release",
+        evaluation_protocol="separated_v2", hypothesis="first bounded baseline",
+        hyper_params=TrainingHyperParams(epochs=2), status="succeeded",
+        metrics={"map50_95": 0.42}, improved=None, decision="keep",
+        evidence={"metric_source": "development_validation"},
+    )
+
+    finalized = training_agent._finalize_experiment_analysis(analysis, experiment)
+
+    assert finalized.ready_for_review is True
+    assert "first comparable baseline" in finalized.headline.lower()
+    assert not any("regression" in risk.lower() for risk in finalized.risks)

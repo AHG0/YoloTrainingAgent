@@ -4,13 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import backend.app.services.agents.model_eval_agent as agent_module
 from backend.app.models.model_eval import (
     ErrorCase,
     EvalMetric,
     ModelVersion,
     TrainingConfig,
 )
-import backend.app.services.agents.model_eval_agent as agent_module
 from backend.app.services.agents.model_eval_agent import run_model_eval_agent
 from backend.app.stores.error_case_store import ErrorCaseStore
 from backend.app.stores.model_version_store import EvalMetricStore, ModelVersionStore

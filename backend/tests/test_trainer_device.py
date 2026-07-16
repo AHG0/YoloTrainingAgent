@@ -8,10 +8,10 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from backend.app.models.training import TrainingHyperParams
 from backend.app.services.trainer import trainer_runner
-from pydantic import ValidationError
 
 
 @pytest.fixture
@@ -77,7 +77,6 @@ def test_runtime_snapshot_shape() -> None:
         "ultralytics_installed",
         "cuda_available",
         "cuda_device_count",
-        "default_dry_run",
         "recommended_device",
     ):
         assert key in snap
@@ -97,6 +96,10 @@ def test_windows_training_defaults_to_zero_dataloader_workers(monkeypatch, tmp_p
 
         def train(self, **kwargs):
             captured.update(kwargs)
+            weights = FakeResult.save_dir / "weights"
+            weights.mkdir(parents=True, exist_ok=True)
+            (weights / "best.pt").write_bytes(b"best")
+            (weights / "last.pt").write_bytes(b"last")
             return FakeResult()
 
     monkeypatch.setattr(trainer_runner.os, "name", "nt")
@@ -110,6 +113,9 @@ def test_windows_training_defaults_to_zero_dataloader_workers(monkeypatch, tmp_p
     trainer_runner._run_ultralytics(job, tmp_path / "data.yaml", tmp_path / "train.log", tmp_path / "artifacts", tmp_path / "weights.pt")
 
     assert captured["workers"] == 0
+    assert captured["optimizer"] == "SGD"
+    assert job.effective_train_args["optimizer"] == "SGD"
+    assert job.effective_train_args["lr0"] == job.hyper_params.lr0
 
 
 def test_live_progress_reporter_persists_training_and_validation_batches(tmp_path) -> None:
@@ -140,10 +146,30 @@ def test_live_progress_reporter_persists_training_and_validation_batches(tmp_pat
     reporter.update("epoch_complete", trainer, force=True)
     reporter.update("epoch_complete", trainer, force=True)
 
+    assert job.progress["epoch"] == 3
     result_lines = [line for line in (tmp_path / "train.log").read_text(encoding="utf-8").splitlines() if "progress epoch=" in line]
     assert len(result_lines) == 1
     assert "epoch=3/10" in result_lines[0]
     assert job.result_metrics["metrics/mAP50(B)"] == pytest.approx(0.55)
+
+
+def test_live_progress_reporter_counts_batches_when_ultralytics_does_not_expose_index(
+    tmp_path, monkeypatch,
+) -> None:
+    job = __import__("backend.app.models.training", fromlist=["TrainingJob"]).TrainingJob(
+        job_id="implicit_batch_progress", dataset_id="ds", hyper_params={"epochs": 2}
+    )
+    reporter = trainer_runner._LiveProgressReporter(job, tmp_path / "train.log", lambda _item: None)
+    trainer = type("Trainer", (), {"epoch": 0, "train_loader": list(range(10)), "metrics": {}})()
+    ticks = iter([0.0, 0.1, 2.1, 2.2, 4.2])
+    monkeypatch.setattr(trainer_runner.time, "monotonic", lambda: next(ticks))
+
+    for _ in range(5):
+        reporter.update("training", trainer, advance_batch=True)
+
+    assert job.progress["batch"] == 5
+    assert job.progress["batches"] == 10
+    assert job.progress["percent"] == pytest.approx(21.25)
 
 
 def test_training_hyperparameters_validate_assignment() -> None:

@@ -4,11 +4,11 @@ from pathlib import Path
 
 import yaml
 
+from backend.app.services.datasets import dataset_service as ds_module
 from backend.app.services.datasets.dataset_service import (
     ExternalYoloDatasetRequest,
     register_external_yolo_dataset,
 )
-from backend.app.services.datasets import dataset_service as ds_module
 from backend.app.services.trainer import trainer_runner
 from backend.app.stores.dataset_version_store import DatasetVersionStore
 
@@ -71,3 +71,36 @@ def test_register_external_yolo_dataset_writes_training_ready_data_yaml(
     assert Path(parsed["train"]).resolve() == (dataset_root / "train" / "images").resolve()
 
     assert trainer_runner._resolve_data_yaml(dv.dataset_id) == normalized_yaml
+
+
+def test_external_dataset_counts_shared_release_split_once(tmp_path: Path, monkeypatch) -> None:
+    dataset_root = tmp_path / "frozen_release"
+    _touch_images(dataset_root / "images" / "test", 3)
+    source_yaml = tmp_path / "holdout_specs" / "data.yaml"
+    source_yaml.parent.mkdir(parents=True)
+    source_yaml.write_text(
+        "\n".join([
+            f"path: {dataset_root.as_posix()}",
+            "train: images/test",
+            "val: images/test",
+            "names: ['water_leak']",
+        ]),
+        encoding="utf-8",
+    )
+    versions = DatasetVersionStore(directory=tmp_path / "versions")
+    monkeypatch.setattr(ds_module, "dataset_version_store", versions)
+
+    version = register_external_yolo_dataset(
+        ExternalYoloDatasetRequest(
+            dataset_id="ds_release_blind_v1",
+            task="water_leak",
+            data_yaml_path=str(source_yaml),
+            purpose="holdout",
+            is_holdout_locked=True,
+            evaluation_role="release",
+            blind=True,
+        ),
+        managed_root=tmp_path / "managed_external",
+    )
+
+    assert version.sample_count == 3

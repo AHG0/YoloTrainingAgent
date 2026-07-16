@@ -3,6 +3,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from backend.app.core.config import PROJECT_ROOT
 from backend.app.models.alarm import Alarm
 
 
@@ -26,8 +27,8 @@ class SimilarCase(BaseModel):
 
 
 class CaseService:
-    def __init__(self, data_path: Path = Path("data/historical_cases.json")) -> None:
-        self.data_path = data_path
+    def __init__(self, data_path: Path | None = None) -> None:
+        self.data_path = data_path or PROJECT_ROOT / "data" / "historical_cases.json"
         self.cases = self._load_cases()
 
     def _load_cases(self) -> list[HistoricalCase]:

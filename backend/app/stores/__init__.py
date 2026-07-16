@@ -1,22 +1,28 @@
-"""共享底座的 file-backed JSON 存储。
+"""共享存储入口。
 
-设计思路对齐 auto-label-project 的"每个对象一份 JSON"做法：
-- 单文件存取，避免引入数据库依赖
-- 目录可以直接 git diff，便于审查
-- 后续可以无痛切换到 SQLite / Postgres，只需替换 Store 实现
+辅助业务对象继续使用 file-backed JSON；训练 Agent 的四类核心事实记录
+可通过一个配置开关切换为 SQLAlchemy/MySQL，服务层不感知具体后端。
 """
-from .autolabel_store import AutoLabelSampleStore, autolabel_sample_store  # noqa: F401
+# One controlled switch point keeps services unaware of persistence mechanics.
+# JSON remains the safe default; SQL repositories must pass the complete live
+# contract before replacing these four source-of-truth globals.
+from backend.app.core.config import settings
+
 from .active_sampler_store import ActiveSamplerRunStore, active_sampler_run_store  # noqa: F401
+from .autolabel_store import AutoLabelSampleStore, autolabel_sample_store  # noqa: F401
+from .autonomy_store import benchmark_store, campaign_state_store, leakage_report_store  # noqa: F401
 from .batch_run_store import BatchRunStore, batch_run_store  # noqa: F401
 from .dataset_version_store import DatasetVersionStore, dataset_version_store  # noqa: F401
 from .error_case_store import ErrorCaseStore, error_case_store  # noqa: F401
+from .experiment_store import ExperimentStore, experiment_store  # noqa: F401
+from .factory import contract_check, create_database_core_stores
+from .model_eval_report_store import ModelEvalReportStore, model_eval_report_store  # noqa: F401
 from .model_version_store import (  # noqa: F401
     EvalMetricStore,
     ModelVersionStore,
     eval_metric_store,
     model_version_store,
 )
-from .model_eval_report_store import ModelEvalReportStore, model_eval_report_store  # noqa: F401
 from .review_store import ReviewStore, review_store  # noqa: F401
 from .trace_store import (  # noqa: F401
     AgentRunStore,
@@ -26,6 +32,39 @@ from .trace_store import (  # noqa: F401
     artifact_store,
     tool_invocation_store,
 )
-from .training_job_store import TrainingJobStore, training_job_store  # noqa: F401
 from .training_agent_store import TrainingAgentRunStore, training_agent_run_store  # noqa: F401
-from .experiment_store import ExperimentStore, experiment_store  # noqa: F401
+from .training_job_store import TrainingJobStore, training_job_store  # noqa: F401
+
+_auto_create_schema = (
+    settings.database_auto_create_schema
+    if settings.database_auto_create_schema is not None
+    else settings.app_env.strip().lower() in {"development", "dev", "test"}
+)
+_database_core_stores = create_database_core_stores(
+    settings.storage_backend,
+    settings.database_url,
+    auto_create_schema=_auto_create_schema,
+    engine_kwargs=(
+        {
+            "pool_size": settings.database_pool_size,
+            "max_overflow": settings.database_max_overflow,
+            "pool_recycle": settings.database_pool_recycle_seconds,
+            "pool_timeout": settings.database_pool_timeout_seconds,
+        }
+        if settings.storage_backend.strip().lower() == "mysql"
+        else None
+    ),
+)
+core_repositories = _database_core_stores
+if _database_core_stores is not None:
+    contract_check(_database_core_stores)
+    dataset_version_store = _database_core_stores.dataset_versions
+    training_agent_run_store = _database_core_stores.training_agent_runs
+    training_job_store = _database_core_stores.training_jobs
+    experiment_store = _database_core_stores.experiments
+    benchmark_store = _database_core_stores.benchmarks
+    campaign_state_store = _database_core_stores.campaign_states
+    leakage_report_store = _database_core_stores.leakage_reports
+    audit_event_store = _database_core_stores.audit_events
+else:
+    audit_event_store = None

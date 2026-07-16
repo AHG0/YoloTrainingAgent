@@ -37,7 +37,6 @@ from backend.app.services.contract import (
 from backend.app.services.rag_service import rag_service
 from backend.app.services.rule_service import RuleCheckResult, check_alarm_rules
 
-
 _REGISTRY = get_model_registry()
 _GENERATE_POLICY = _REGISTRY.policy("generate", {"json_retry_attempts": 3})
 _CRITIC_POLICY = _REGISTRY.policy(

@@ -4,9 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import backend.app.services.agents.autolabel_agent as autolabel_module
 from backend.app.models.autolabel import ManifestRow
 from backend.app.services.agents.autolabel_agent import run_autolabel_agent
-import backend.app.services.agents.autolabel_agent as autolabel_module
 from backend.app.stores.autolabel_store import AutoLabelSampleStore
 from backend.app.stores.batch_run_store import BatchRunStore
 from backend.app.stores.review_store import ReviewStore

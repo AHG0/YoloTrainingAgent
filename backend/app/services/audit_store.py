@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from backend.app.core.time import now_iso
 
 
 class AuditStore:
@@ -25,7 +26,7 @@ class AuditStore:
             raise ValueError(f"unsafe analysis_id: {analysis_id!r}")
         self.directory.mkdir(parents=True, exist_ok=True)
         record = {
-            "written_at": datetime.now(timezone.utc).isoformat(),
+            "written_at": now_iso(),
             "analysis_id": analysis_id,
             **payload,
         }

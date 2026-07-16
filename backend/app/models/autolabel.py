@@ -5,21 +5,25 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.app.core.time import now_iso
+
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_iso()
+
+
+SAFE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,199}$"
 
 
 # ---------- AutoLabelSample 及其子结构 ----------
 
 
 class ImageAsset(BaseModel):
-    image_id: str
+    image_id: str = Field(pattern=SAFE_ID_PATTERN)
     image_uri: str
     width: int = Field(gt=0)
     height: int = Field(gt=0)
@@ -60,7 +64,7 @@ class QualityCheck(BaseModel):
 
 
 class LabelObject(BaseModel):
-    object_id: str
+    object_id: str = Field(pattern=SAFE_ID_PATTERN)
     object_type: str
     box: BoxXYXY
     geometry_source: Literal["detector", "vlm_detector", "manual"] = "vlm_detector"
@@ -87,7 +91,7 @@ class ExportState(BaseModel):
 
 
 class AutoLabelSample(BaseModel):
-    sample_id: str
+    sample_id: str = Field(pattern=SAFE_ID_PATTERN)
     image_asset: ImageAsset
     objects: list[LabelObject] = Field(default_factory=list)
     workflow: WorkflowState = Field(default_factory=WorkflowState)
@@ -100,8 +104,8 @@ class AutoLabelSample(BaseModel):
 class ManifestRow(BaseModel):
     """对应 auto-label-project manifest.csv 的一行，作为 agent 输入。"""
 
-    sample_id: str
-    image_id: str
+    sample_id: str = Field(pattern=SAFE_ID_PATTERN)
+    image_id: str = Field(pattern=SAFE_ID_PATTERN)
     image_uri: str
     source_type: Literal["manual_upload", "video_frame", "generated"] = "manual_upload"
     task_mode: Literal["direct", "generation"] = "direct"
@@ -122,7 +126,7 @@ class BatchSampleSummary(BaseModel):
 
 
 class BatchRun(BaseModel):
-    batch_id: str
+    batch_id: str = Field(pattern=SAFE_ID_PATTERN)
     pipeline_id: str = "gds_autolabel_agent"
     pipeline_version: str = "0.1.0"
     started_at: str = Field(default_factory=_now_iso)
@@ -143,9 +147,9 @@ class BatchRun(BaseModel):
 
 
 class ReviewRecord(BaseModel):
-    review_id: str
-    sample_id: str
-    batch_id: str
+    review_id: str = Field(pattern=SAFE_ID_PATTERN)
+    sample_id: str = Field(pattern=SAFE_ID_PATTERN)
+    batch_id: str = Field(pattern=SAFE_ID_PATTERN)
     enqueued_at: str = Field(default_factory=_now_iso)
     priority: Literal["low", "medium", "high"] = "medium"
     reason: str

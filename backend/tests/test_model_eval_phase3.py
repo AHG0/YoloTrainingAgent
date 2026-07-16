@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
-from fastapi.testclient import TestClient
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 
 from backend.app.api.routes import model_eval as route_module
 from backend.app.main import create_app
@@ -157,6 +158,7 @@ def _wire_stores(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(service, "model_eval_report_store", reports)
     monkeypatch.setattr(route_module, "model_eval_report_store", reports)
     monkeypatch.setattr(route_module, "error_case_store", errors)
+    monkeypatch.setattr(route_module, "model_version_store", versions)
     return versions, datasets, metrics, errors, reports
 
 
@@ -219,6 +221,7 @@ def test_model_eval_allows_candidate_when_metrics_and_errors_improve(tmp_path: P
     assert report.deployment_decision == "allow"
     assert report.candidate_metric is not None
     assert report.candidate_metric.map50_95 == 0.60
+    assert report.candidate_metric.f1 == pytest.approx(2 * 0.86 * 0.82 / (0.86 + 0.82))
     assert report.base_metric is not None
     assert report.version_comparison.metric_deltas["map50_95_delta"] == 0.05
     assert report.error_case_ids == []
@@ -337,3 +340,77 @@ def test_model_eval_run_api_and_report_error_queries(tmp_path: Path, monkeypatch
     assert response.json()["deployment_decision"] == "allow"
     assert client.get("/api/model-eval/reports/report_api").status_code == 200
     assert client.get("/api/model-eval/errors?report_id=report_api").status_code == 200
+
+
+def test_release_report_is_the_only_production_transition(tmp_path: Path, monkeypatch) -> None:
+    versions, _, _, _, reports = _wire_stores(tmp_path, monkeypatch)
+    from backend.app.models.model_eval import DeploymentSuggestion, ModelEvalReport, VersionComparison
+
+    base = _version("base")
+    base.stage = "production"
+    candidate = _version("candidate")
+    versions.upsert(base)
+    versions.upsert(candidate)
+    report = ModelEvalReport(
+        report_id="allowed_report",
+        base_version_id=base.version_id,
+        candidate_version_id=candidate.version_id,
+        summary="gate passed",
+        version_comparison=VersionComparison(
+            base_version_id=base.version_id,
+            candidate_version_id=candidate.version_id,
+            candidate_wins=True,
+        ),
+        deployment_suggestion=DeploymentSuggestion(
+            target_version_id=candidate.version_id,
+            decision="promote",
+            rationale="all gates passed",
+        ),
+        deployment_decision="allow",
+    )
+    reports.upsert(report)
+    client = TestClient(create_app())
+
+    direct = candidate.model_copy(update={"stage": "production"})
+    assert client.post("/api/model-eval/versions", json=direct.model_dump(mode="json")).status_code == 400
+    response = client.post("/api/model-eval/reports/allowed_report/apply")
+
+    assert response.status_code == 200
+    assert response.json()["stage"] == "production"
+    assert versions.get("base").stage == "archived"
+    assert reports.get("allowed_report").audit["released_version_id"] == "candidate"
+
+    rejected = report.model_copy(deep=True)
+    rejected.report_id = "rejected_report"
+    rejected.deployment_decision = "reject"
+    reports.upsert(rejected)
+    assert client.post("/api/model-eval/reports/rejected_report/apply").status_code == 400
+
+
+def test_prediction_batch_preserves_original_sample_ids(tmp_path: Path) -> None:
+    from backend.app.services.model_eval.eval_runner import YoloEvaluationRunner
+
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    images = [image_dir / f"original-{index}.jpg" for index in range(6)]
+    for image in images:
+        image.write_bytes(b"test")
+    predict_calls = []
+    def predict(**kwargs):
+        predict_calls.append(kwargs)
+        return iter([
+            SimpleNamespace(path=f"image{index}", boxes=SimpleNamespace(
+                xyxy=[[1.0, 2.0, 3.0, 4.0]], cls=[0.0], conf=[0.9]
+            ))
+            for index, _source in enumerate(kwargs["source"])
+        ])
+    model = SimpleNamespace(predict=predict)
+
+    boxes = YoloEvaluationRunner()._predict_boxes(model, [image_dir], {0: "leak"}, 0.25)
+
+    assert [box.sample_id for box in boxes] == [f"original-{index}" for index in range(6)]
+    # Release evaluation deliberately uses single-image inference. The
+    # long-lived Celery worker may still hold allocator state from training;
+    # batching here previously caused intermittent CUDA OOM on an 8 GiB GPU.
+    assert [len(call["source"]) for call in predict_calls] == [1, 1, 1, 1, 1, 1]
+    assert all(call["stream"] is True for call in predict_calls)

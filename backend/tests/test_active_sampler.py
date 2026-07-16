@@ -5,7 +5,6 @@ from fastapi.testclient import TestClient
 from backend.app.api.routes import active_sampler as active_route
 from backend.app.api.routes import reviews as reviews_route
 from backend.app.main import create_app
-from backend.app.stores.active_sampler_store import ActiveSamplerRunStore
 from backend.app.services.active_sampler.embedding_provider import EmbeddingProvider
 from backend.app.services.active_sampler.sampler_service import (
     ActiveSamplerRequest,
@@ -13,6 +12,7 @@ from backend.app.services.active_sampler.sampler_service import (
     ModelPrediction,
     run_active_sampler,
 )
+from backend.app.stores.active_sampler_store import ActiveSamplerRunStore
 from backend.app.stores.review_store import ReviewStore
 
 

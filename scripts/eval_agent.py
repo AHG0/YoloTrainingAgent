@@ -1,11 +1,11 @@
 import json
+import os
 import time
 from pathlib import Path
 
 import httpx
 
-
-API_URL = "http://127.0.0.1:8000/api/agent/analyze"
+API_URL = f"{os.getenv('API_BASE_URL', 'http://127.0.0.1:7000').rstrip('/')}/api/agent/analyze"
 CASES_PATH = Path("data/eval_cases.json")
 
 
