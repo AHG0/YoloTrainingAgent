@@ -31,6 +31,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app.core.config import PROJECT_ROOT
 from backend.app.core.time import now_iso
+from backend.app.models.agent_harness import HarnessCase, HarnessExecution
 from backend.app.models.benchmark import BenchmarkRun
 from backend.app.models.dataset import DatasetLeakageReport, DatasetVersion
 from backend.app.models.experiment import CampaignState, ExperimentRecord
@@ -114,6 +115,11 @@ class ToolCallRow(CoreBase):
     arguments_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     result_json: Mapped[Any | None] = mapped_column(JSON, nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="")
+    origin: Mapped[str] = mapped_column(String(48), default="legacy", index=True)
+    execution_source: Mapped[str] = mapped_column(String(48), default="legacy", index=True)
+    decision_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    call_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[str] = mapped_column(String(64), index=True)
     __table_args__ = (
         UniqueConstraint("run_id", "sequence_no", name="uq_tool_call_run_sequence"),
@@ -164,6 +170,38 @@ class DatasetLeakageReportRow(CoreBase):
     status: Mapped[str] = mapped_column(String(32), index=True)
     created_at: Mapped[str] = mapped_column(String(64), index=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+
+class HarnessCaseRow(CoreBase):
+    __tablename__ = "agent_harness_cases"
+    case_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    task: Mapped[str] = mapped_column(String(64), index=True)
+    case_type: Mapped[str] = mapped_column(String(32), index=True)
+    source_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    revision: Mapped[int] = mapped_column(default=1)
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    active: Mapped[bool] = mapped_column(default=True, index=True)
+    created_at: Mapped[str] = mapped_column(String(64), index=True)
+    updated_at: Mapped[str] = mapped_column(String(64), index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    __table_args__ = (
+        Index("ix_harness_case_task_active", "task", "active"),
+        UniqueConstraint("source_run_id", "revision", name="uq_harness_case_source_revision"),
+    )
+
+
+class HarnessExecutionRow(CoreBase):
+    __tablename__ = "agent_harness_executions"
+    execution_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    case_id: Mapped[str] = mapped_column(String(128), index=True)
+    mode: Mapped[str] = mapped_column(String(32), index=True)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    candidate_run_id: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
+    hard_gate_passed: Mapped[bool] = mapped_column(default=False, index=True)
+    started_at: Mapped[str] = mapped_column(String(64), index=True)
+    finished_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    __table_args__ = (Index("ix_harness_execution_case_started", "case_id", "started_at"),)
 
 
 class AuditEvent(BaseModel):
@@ -232,7 +270,11 @@ class SqlAlchemyJsonRepository(Generic[T, R]):
         return items if predicate is None else [item for item in items if predicate(item)]
 
     def latest(self, limit: int = 20) -> list[T]:
-        created_at = getattr(self.row_cls, "created_at")
+        created_at = getattr(self.row_cls, "created_at", None)
+        if created_at is None:
+            created_at = getattr(self.row_cls, "started_at", None)
+        if created_at is None:
+            created_at = getattr(self.row_cls, "updated_at")
         with self._session_factory() as session:
             rows = session.scalars(select(self.row_cls).order_by(created_at.desc()).limit(limit)).all()
             return [self.model_cls.model_validate(row.payload) for row in rows]
@@ -366,7 +408,10 @@ class SqlAlchemyTrainingAgentRunRepository(SqlAlchemyJsonRepository[TrainingAgen
                 call_values = {
                     "run_id": item.run_id, "sequence_no": sequence_no, "tool_name": call.tool,
                     "outcome": call.outcome, "arguments_json": call.arguments,
-                    "result_json": call.result, "summary": call.summary, "created_at": item.updated_at,
+                    "result_json": call.result, "summary": call.summary,
+                    "origin": call.origin, "execution_source": call.execution_source,
+                    "decision_turn": call.decision_turn, "call_id": call.call_id,
+                    "latency_ms": call.latency_ms, "created_at": item.updated_at,
                 }
                 if call_row is None:
                     session.add(ToolCallRow(**call_values))
@@ -511,6 +556,24 @@ class CoreRepositories:
                 "report_id": item.report_id, "training_dataset_id": item.training_dataset_id,
                 "evaluation_dataset_id": item.evaluation_dataset_id, "status": item.status,
                 "created_at": item.created_at,
+            },
+        )
+        self.harness_cases = SqlAlchemyJsonRepository(
+            factory, HarnessCaseRow, HarnessCase, "case_id",
+            lambda item: {
+                "case_id": item.case_id, "task": item.task, "case_type": item.case_type,
+                "source_run_id": item.source_run_id, "revision": item.revision,
+                "content_hash": item.content_hash, "active": item.active,
+                "created_at": item.created_at, "updated_at": item.updated_at,
+            },
+        )
+        self.harness_executions = SqlAlchemyJsonRepository(
+            factory, HarnessExecutionRow, HarnessExecution, "execution_id",
+            lambda item: {
+                "execution_id": item.execution_id, "case_id": item.case_id, "mode": item.mode,
+                "status": item.status, "candidate_run_id": item.candidate_run_id,
+                "hard_gate_passed": bool(item.score_summary.get("hard_gate_passed")),
+                "started_at": item.started_at, "finished_at": item.finished_at,
             },
         )
 

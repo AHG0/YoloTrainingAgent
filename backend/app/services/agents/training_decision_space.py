@@ -204,9 +204,9 @@ def validate_recoverable_decision(
     """Normalize only unambiguous relation conflicts, then apply the full policy.
 
     This is intentionally narrower than repairing arbitrary model output.  It is
-    used by the bounded JSON protocol recovery path, where ``patience`` greater
-    than a deliberately small epoch budget has one safe interpretation: early
-    stopping cannot wait longer than the run itself.
+    used by the bounded JSON protocol recovery path, where ``patience`` or
+    ``warmup_epochs`` greater than a deliberately small epoch budget has one
+    safe interpretation: neither phase can outlive the run itself.
     """
     raw = deepcopy(payload)
     normalized = deepcopy(payload)
@@ -238,6 +238,35 @@ def validate_recoverable_decision(
             "original": patience,
             "normalized": epochs,
             "reason": "early-stopping patience cannot exceed the bounded training duration",
+        })
+
+    warmup = normalized.get("warmup_epochs")
+    warmup_rule = effective_decision_space(
+        constraints=constraints,
+        dataset_ids=dataset_ids,
+    )["parameters"]["warmup_epochs"]
+    warmup_minimum = warmup_rule.get("minimum")
+    warmup_maximum = warmup_rule.get("effective_maximum", warmup_rule.get("maximum"))
+    warmup_has_valid_local_range = (
+        isinstance(warmup, (int, float))
+        and not isinstance(warmup, bool)
+        and math.isfinite(float(warmup))
+        and (warmup_minimum is None or warmup >= warmup_minimum)
+        and (warmup_maximum is None or warmup <= warmup_maximum)
+    )
+    if (
+        isinstance(epochs, int)
+        and not isinstance(epochs, bool)
+        and warmup_has_valid_local_range
+        and warmup > epochs
+    ):
+        normalized["warmup_epochs"] = float(epochs)
+        corrections.append({
+            "field": "warmup_epochs",
+            "rule": "warmup_epochs<=epochs",
+            "original": warmup,
+            "normalized": float(epochs),
+            "reason": "warmup duration cannot exceed the bounded training duration",
         })
 
     evidence = validate_decision(

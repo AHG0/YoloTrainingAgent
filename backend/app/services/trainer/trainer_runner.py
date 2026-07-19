@@ -21,6 +21,11 @@ from backend.app.models.training import TrainingJob
 from backend.app.stores import dataset_version_store
 
 
+class TrainingCancelled(RuntimeError):
+    """Raised by the persistence fence when an operator cancels a live job."""
+
+
+
 def _now_iso() -> str:
     return now_iso()
 
@@ -180,6 +185,9 @@ class _LiveProgressReporter:
         self.logged_epochs: set[int] = set()
         self.stage_batch_counts: dict[tuple[int, str], int] = {}
         self.persistence_degraded = False
+        self.best_metric = float("-inf")
+        self.best_epoch = 0
+        self.epochs_without_improvement = 0
 
     @staticmethod
     def _length(value: object) -> int | None:
@@ -257,6 +265,22 @@ class _LiveProgressReporter:
             progress.update(normalized_metrics)
             if normalized_metrics:
                 self.job.result_metrics = normalized_metrics
+        if stage == "epoch_complete":
+            current_metric = progress.get("metrics/mAP50-95(B)")
+            if current_metric is None:
+                current_metric = progress.get("fitness")
+            if current_metric is not None and float(current_metric) > self.best_metric:
+                self.best_metric = float(current_metric)
+                self.best_epoch = current_epoch
+                self.epochs_without_improvement = 0
+            else:
+                self.epochs_without_improvement += 1
+            progress.update({
+                "best_epoch": self.best_epoch,
+                "best_metric": None if self.best_metric == float("-inf") else self.best_metric,
+                "epochs_without_improvement": self.epochs_without_improvement,
+                "early_stopping_patience": self.job.hyper_params.patience,
+            })
         self.job.progress = progress
         self.last_update = now
         self.last_stage = stage
@@ -276,6 +300,11 @@ class _LiveProgressReporter:
             try:
                 self.on_update(self.job)
                 self.persistence_degraded = False
+            except TrainingCancelled:
+                # Cancellation is a control-plane terminal signal, not a
+                # transient persistence outage. Propagate it into Ultralytics
+                # so the GPU loop stops at the next progress callback.
+                raise
             except Exception as exc:
                 # Do not emit the same database outage every two seconds. One
                 # warning preserves the evidence while keeping the training log
@@ -335,8 +364,16 @@ def _run_ultralytics(
     train_extra.setdefault("optimizer", "SGD")
     resume_from = job.progress.get("resume_from")
     resume_path = Path(str(resume_from)) if resume_from else None
+    initial_path = Path(job.initial_weights_path) if job.initial_weights_path else None
+    model_source = resume_path or initial_path or Path(hp.base_weights)
     job.effective_train_args = {
-        "model_source": str(resume_path) if resume_path is not None else hp.base_weights,
+        "model_source": str(model_source),
+        "initialization_mode": (
+            "checkpoint_resume" if resume_path is not None
+            else "champion_warm_start" if initial_path is not None
+            else "registered_base_weights"
+        ),
+        "parent_experiment_id": job.parent_experiment_id,
         "data": str(data_yaml.resolve()),
         "epochs": hp.epochs,
         "imgsz": hp.imgsz,
@@ -362,7 +399,9 @@ def _run_ultralytics(
     expected_save_dir = project_dir / job.job_id
     if resume_path is not None and not resume_path.exists():
         raise RuntimeError(f"resume checkpoint not found: {resume_path}")
-    model = YOLO(str(resume_path) if resume_path is not None else hp.base_weights)
+    if initial_path is not None and not initial_path.exists():
+        raise RuntimeError(f"champion initialization weights not found: {initial_path}")
+    model = YOLO(str(model_source))
     reporter = _LiveProgressReporter(job, log_path, on_update)
     add_callback = getattr(model, "add_callback", None)
     if callable(add_callback):
@@ -486,6 +525,14 @@ def run_training_job(
             "early_stopped": bool(
                 completed_epochs is not None and completed_epochs < job.hyper_params.epochs
             ),
+            **{
+                key: job.progress[key]
+                for key in (
+                    "best_epoch", "best_metric", "epochs_without_improvement",
+                    "early_stopping_patience",
+                )
+                if key in job.progress
+            },
         }
         _append_log(log_path, f"job succeeded metrics={json.dumps(metrics)}")
     except Exception as exc:

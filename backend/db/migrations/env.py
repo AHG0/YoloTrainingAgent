@@ -8,6 +8,7 @@ from sqlalchemy import engine_from_config, pool
 
 from backend.app.core.config import settings
 from backend.app.db.core_repositories import CoreBase
+from backend.app.db.distributed_repositories import DistributedBase
 
 config = context.config
 if config.config_file_name is not None:
@@ -16,7 +17,7 @@ if config.config_file_name is not None:
 database_url = os.getenv("DATABASE_URL") or settings.database_url
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
-target_metadata = CoreBase.metadata
+target_metadata = [CoreBase.metadata, DistributedBase.metadata]
 
 
 def run_migrations_offline() -> None:

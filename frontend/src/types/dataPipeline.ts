@@ -55,6 +55,8 @@ export type TrainingJob = {
   task: string;
   model_name: string;
   hyper_params: TrainingHyperParams;
+  initial_weights_path: string | null;
+  parent_experiment_id: string | null;
   status: TrainingJobStatus;
   celery_task_id: string | null;
   execution_backend: "celery" | "local_thread" | null;

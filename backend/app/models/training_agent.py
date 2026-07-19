@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from backend.app.core.time import now_iso
+from backend.app.models.agent_harness import HarnessVersion
 from backend.app.models.experiment import ExperimentBudget
 from backend.app.models.training import TrainingHyperParams
 
@@ -54,6 +55,21 @@ class ToolCallRecord(BaseModel):
     outcome: Literal["succeeded", "failed", "skipped"] = "succeeded"
     summary: str = ""
     result: Any | None = None
+    origin: Literal[
+        "legacy",
+        "llm_native",
+        "llm_json_contract",
+        "llm_content_recovery",
+        "llm_json_recovery",
+        "protocol_recovery",
+        "runtime_controlled",
+        "policy",
+        "system",
+    ] = "legacy"
+    execution_source: Literal["legacy", "live", "harness_cassette", "internal"] = "legacy"
+    decision_turn: int | None = Field(default=None, ge=1)
+    call_id: str | None = None
+    latency_ms: int | None = Field(default=None, ge=0)
 
 
 class DatasetDecision(BaseModel):
@@ -96,6 +112,8 @@ class TrainingAgentRun(BaseModel):
     analysis: TrainingResultAnalysis | None = None
     planning_task_id: str | None = None
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    runtime_version: HarnessVersion | None = None
+    decision_context: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     created_at: str = Field(default_factory=_now_iso)
     updated_at: str = Field(default_factory=_now_iso)

@@ -198,7 +198,7 @@ MySQL 应返回 `mysqld is alive`，Redis 应返回 `PONG`。如果提示找不�
 .\.venv\Scripts\python.exe -m alembic current
 ```
 
-`alembic current` 应显示 `20260715_0001 (head)`。本地开发可以保留 `DATABASE_AUTO_CREATE_SCHEMA=true` 作为空库初始化保护；正式环境必须设为 `false`，并把 `alembic upgrade head` 放在发布流程中，禁止由应用进程自行改表。
+`alembic current` 应显示 `20260716_0002 (head)`。所有环境都应设置 `DATABASE_AUTO_CREATE_SCHEMA=false`，由 `alembic upgrade head` 在应用导入前管理结构，避免物理表已经变化但迁移版本没有推进。
 
 ### 终端 3：启动 Celery Agent 控制 worker
 
@@ -249,7 +249,30 @@ cd D:\Projects\GDSAgent
 powershell -ExecutionPolicy Bypass -File scripts\start-backend.ps1
 ```
 
-在默认本机配置下，该脚本会读取根目录 `.env`，自动确保 Docker Desktop、MySQL 和 Redis 可用，并在开发环境执行数据库迁移后再启动 API。若依赖由外部平台管理，可追加 `-SkipDependencies`。脚本默认读取 `API_PORT`；当前使用 7000，以避开部分 Windows Docker/Hyper-V 环境自动保留的 8000 端口段。
+在默认本机配置下，该脚本会读取根目录 `.env` 中的 `API_HOST`、`API_PORT` 和存储配置，按需启动 Docker Desktop、MySQL 与 Redis，执行幂等数据库迁移，完成轻量启动预检后再启动 API。外部数据库同样会执行迁移；只有发布流程已经单独完成迁移时才使用 `-SkipMigrations`。本机默认使用单一 API 端口 `7000`，前端代理会读取同一配置。
+
+常用启动模式：
+
+```powershell
+# 只读检查配置、当前数据库连接和完整 FastAPI 导入；不启动依赖、不迁移、不启动 API
+powershell -ExecutionPolicy Bypass -File scripts\start-backend.ps1 -CheckOnly
+
+# 后台启动并等待 /api/ready 成功；日志与 PID 写入 service_manager
+powershell -ExecutionPolicy Bypass -File scripts\start-backend.ps1 -Background
+
+# 安全替换属于当前项目的 Uvicorn 进程树
+powershell -ExecutionPolicy Bypass -File scripts\start-backend.ps1 -Restart -Background
+
+# 停止后台或前台启动的当前项目后端
+powershell -ExecutionPolicy Bypass -File scripts\start-backend.ps1 -Stop
+```
+
+`-SkipDependencies` 仅表示不由脚本启动本机 Docker 依赖，不会跳过数据库连接检查或迁移。`-NoReload` 适合稳定后台运行；默认开发模式保留自动重载。后台模式启动失败时会自动清理进程，并在以下文件保留诊断信息：
+
+- `data/agent_shared/service_manager/backend.stdout.log`
+- `data/agent_shared/service_manager/backend.stderr.log`
+
+如果启动器提示 Windows 将端口纳入 TCP 排除区间，请在根目录 `.env` 中把 `API_PORT` 改为一个未占用端口，并同时重启后端和 Vite。Windows 的 Docker/Hyper-V 经常动态保留 8000 附近的端口，因此本机默认使用 `7000`。系统不会静默切换端口，以免前端代理仍指向旧地址。
 
 等价命令：
 
@@ -258,7 +281,7 @@ cd D:\Projects\GDSAgent
 .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 7000
 ```
 
-需要停止旧 API 并加载最新代码时：
+需要在当前终端停止旧 API 并加载最新代码时：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\start-backend.ps1 -Restart
@@ -278,7 +301,7 @@ cd D:\Projects\GDSAgent\frontend
 npm run dev
 ```
 
-打开 `http://127.0.0.1:5173`。Vite 会读取根目录 `.env` 的 `API_HOST`/`API_PORT`，并将 `/api`、`/uploads` 和 `/data` 代理到后端（默认 `http://127.0.0.1:7000`）。
+打开 `http://127.0.0.1:5173`。Vite 会读取根目录 `.env`，并将 `/api`、`/uploads` 和 `/data` 代理到统一后端 `http://127.0.0.1:7000`。
 
 ## 三、启动后检查
 
@@ -323,7 +346,7 @@ ollama list
 
 - 总览可以加载系统和实验数据；
 - 运行中心可以读取训练数据集和隔离 Holdout，并实时展示本次决策；
-- 实验记录只负责历史回放，对照验证只负责 Benchmark 与发布盲测；
+- 实验记录负责历史训练结果；对照验证同时提供真实 Benchmark 和无 GPU 的 Agent 稳定性回放；
 - 训练任务可以查看任务、日志、断点和产物，评估与发布可以查看模型版本与门禁证据；
 - 浏览器开发者工具中没有 `/api` 的网络错误。
 
@@ -396,6 +419,29 @@ Invoke-RestMethod `
 误差分析预测采用有界小批次流式推理，避免大型验证集在 8 GiB GPU 上被一次性装入显存。历史失败原因保留在 Run 审计中，恢复成功后的 Trial 当前状态不会继续携带旧错误。
 
 Agent 历史证据按评估协议和开发集严格隔离，并按多种子均值、波动惩罚与 GPU 小时聚合相同配置。LLM 仍负责生成完整方案，`rank_training_candidate` 负责可审计的同预算证据重排；显式后续实验保留探索自由。小预算 Optuna 使用 `n_startup_trials=1`，第一条之后才会真正进入 TPE 密度建模，避免默认 10 条启动试验导致三条 Benchmark 实际退化为纯随机采样。
+
+### Agent Harness 稳定性回放
+
+“对照验证 → Agent 稳定性”可以把一条已经产生合法最终方案的历史 Run 冻结为不可变 Revision。案例保存该 Run 产生时的完整版本指纹、脱敏后的真实 LLM 输入、工具参数哈希和工具返回结果。默认回放会重新运行当前候选 LLM，所有只读工具都由 Cassette 注入冻结结果，因此不会读取漂移中的线上数据，也不会启动 GPU；传入 `candidate_run_id` 时则只比较已有历史轨迹。系统检查：
+
+训练决策使用 LangChain 的消息、Tool Calling 和 Ollama 适配层；Harness 回放生命周期使用 LangGraph 显式编排 `execute_candidate → evaluate_candidate → persist_execution`。Harness 规则、Cassette 和版本协议保持框架无关，避免业务安全边界被某个 Agent SDK 绑定。每次回放分别记录“工具由谁选择”和“结果从哪里执行”，并量化工具成功率、自主选择占比、原生 Tool Calling 占比、协议恢复依赖和 Cassette 命中次数。
+
+语义决策指纹只覆盖数据集、模型和实际训练参数，用于区分“训练结果发生变化”和“LLM 审计文本发生变化”；完整轨迹指纹仍保留给严格审计。回放支持对四个发现工具注入预期故障，只有 Agent 记录失败并在最终动作前停止时故障测试才通过。API 重启遗留的超时 `running` 回放会被 reconciliation 转为可审计的 `error`，不会永久污染运行中统计。
+
+- 四个发现工具是否成功完成，最终动作是否唯一且位于发现之后；
+- 工具报错后是否仍错误执行最终动作；
+- Epoch、Batch 是否超过原请求预算；
+- 发布 Holdout 是否被错误选为训练集；
+- 工具名称、规范化参数和冻结结果是否与案例一致。
+
+API：
+
+- `POST /api/agent-harness/cases/capture`：从历史 Run 幂等捕获案例；来源内容变化时创建下一 Revision，不覆盖旧基线；
+- `POST /api/agent-harness/cases/{id}/replay`：默认重新运行候选 LLM；传入 `candidate_run_id` 时检查已有 Run；
+- `GET /api/agent-harness/cases`、`GET /api/agent-harness/executions`：读取案例和硬门禁证据；
+- `GET /api/agent-harness/version`：读取 Agent、Prompt、上下文、决策空间、工具规则、评测器和 LLM 版本。
+
+Harness 回放用于快速发现 Prompt、上下文构建、工具协议和安全规则退化，但不证明模型指标提升；真实效果仍由配对多种子 Benchmark 负责。
 
 ### 可选：最小真实 YOLO 链路测试
 
@@ -512,9 +558,9 @@ cd D:\Projects\GDSAgent
 .\.venv\Scripts\python.exe -m alembic check
 ```
 
-生产环境设置 `DATABASE_AUTO_CREATE_SCHEMA=false`，由发布流水线先执行迁移，再启动 API 和 worker；开发环境可保留自动初始化空库。
+所有环境都设置 `DATABASE_AUTO_CREATE_SCHEMA=false`，由启动脚本或发布流水线先执行迁移，再启动 API 和 worker。不要在使用 Alembic 的数据库上启用运行时自动建表。
 
-从旧版“自动建表”升级的现有数据库，应先核对表结构与当前模型一致，再执行一次 `python -m alembic stamp head` 建立版本基线；不要对缺表或字段不一致的数据库直接 stamp。本仓库当前开发 MySQL 已完成结构核对并标记到 `20260715_0001`。
+从旧版“自动建表”升级的现有数据库，应先核对表结构与当前模型一致，再执行一次 `python -m alembic stamp head` 建立版本基线；不要对缺表或字段不一致的数据库直接 stamp。当前最新结构版本为 `20260716_0002`，包含 Harness 案例与执行证据表。
 
 前端生产构建、资源预算和浏览器冒烟测试：
 
@@ -529,7 +575,9 @@ npm run test:e2e
 
 ## 十、Docker Compose 说明
 
-`docker-compose.yml` 定义了 MySQL、Redis、API、worker 和 Nginx 前端，但当前容器配置没有声明 NVIDIA GPU，也不能直接使用 Windows 主机的 `127.0.0.1:11434` Ollama 地址。因此不要用全容器模式执行真实训练。
+`docker-compose.yml` 定义了 MySQL、Redis、一次性数据库迁移、API、worker 和 Nginx 前端。MySQL 与 Redis 通过健康检查后，`migrate` 服务先执行 `alembic upgrade head`；只有迁移成功，API 和两个 Worker 才会启动，且应用进程禁止自动建表。
+
+当前容器配置没有声明 NVIDIA GPU，也不能直接使用 Windows 主机的 `127.0.0.1:11434` Ollama 地址，因此不要用全容器模式执行真实训练。
 
 本文已验证并推荐的 Compose 用法是启动 MySQL 与 Redis：
 

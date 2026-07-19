@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any, Callable
 
 from filelock import FileLock
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.app.core.time import now_beijing, now_iso
 from backend.app.models.dataset import DatasetVersion
@@ -24,6 +25,7 @@ from backend.app.models.training_agent import (
     TrainingResultAnalysis,
 )
 from backend.app.services.adapters.llm_adapter import build_training_planner_llm, extract_json_block
+from backend.app.services.agents.context_snapshot import sanitize_context, serialize_messages
 from backend.app.services.agents.dataset_quality import inspect_training_candidates
 from backend.app.services.agents.training_decision_space import (
     effective_decision_space,
@@ -32,6 +34,7 @@ from backend.app.services.agents.training_decision_space import (
     validate_decision,
     validate_recoverable_decision,
 )
+from backend.app.services.agents.versioning import current_agent_version
 from backend.app.services.datasets import export_dataset
 from backend.app.services.experiments import (
     complete_experiment,
@@ -68,22 +71,45 @@ def _history_for_request(request: TrainingAgentRequest, dataset: DatasetVersion)
         and bool(request.development_dataset_id or request.release_holdout_dataset_id)
     )
     if not separated and not request.history_cutoff_at:
-        return history_snapshot(*args)
-    return history_snapshot(
-        *args,
-        created_before=request.history_cutoff_at,
-        metric_source=(
-            "development_validation" if separated else "locked_holdout"
-        ),
-        evaluation_dataset_id=(
-            request.development_dataset_id or dataset.dataset_id
-            if separated else None
-        ),
+        snapshot = history_snapshot(*args)
+    else:
+        snapshot = history_snapshot(
+            *args,
+            created_before=request.history_cutoff_at,
+            metric_source=(
+                "development_validation" if separated else "locked_holdout"
+            ),
+            evaluation_dataset_id=(
+                request.development_dataset_id or dataset.dataset_id
+                if separated else None
+            ),
+        )
+    return {**snapshot, "campaign_memory": _campaign_exploration_context(request)}
+
+
+def _record(
+    tool: str,
+    arguments: dict[str, Any],
+    summary: str,
+    result: Any | None = None,
+    *,
+    origin: str = "system",
+    execution_source: str = "internal",
+    decision_turn: int | None = None,
+    call_id: str | None = None,
+    latency_ms: int | None = None,
+) -> ToolCallRecord:
+    return ToolCallRecord(
+        tool=tool,
+        arguments=arguments,
+        summary=summary,
+        result=result,
+        origin=origin,
+        execution_source=execution_source,
+        decision_turn=decision_turn,
+        call_id=call_id,
+        latency_ms=latency_ms,
     )
-
-
-def _record(tool: str, arguments: dict[str, Any], summary: str, result: Any | None = None) -> ToolCallRecord:
-    return ToolCallRecord(tool=tool, arguments=arguments, summary=summary, result=result)
 
 
 def _tool_result_summary(tool: str, result: Any) -> str:
@@ -129,12 +155,99 @@ def _recover_tool_calls_from_text(content: str, *, final_action: str | None = No
     return recovered
 
 
-def _compact_discovery_context(discovery_results: dict[str, Any]) -> dict[str, Any]:
+def _history_item_is_policy_compatible(item: Any, request: TrainingAgentRequest) -> bool:
+    if not isinstance(item, dict) or not isinstance(item.get("hyper_params"), dict):
+        return False
+    dataset_ids = _decision_candidate_ids(request)
+    dataset_id = request.dataset_id or (dataset_ids[0] if dataset_ids else "")
+    hp = item["hyper_params"]
+    payload = {"dataset_id": dataset_id, **{
+        name: hp[name]
+        for name in (
+            "base_weights", "epochs", "imgsz", "batch", "lr0", "patience",
+            "optimizer", "weight_decay", "warmup_epochs", "freeze", "augmentation_profile",
+        )
+        if name in hp
+    }}
+    try:
+        validate_decision(
+            payload,
+            constraints=_decision_constraints(request),
+            dataset_ids=dataset_ids,
+        )
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _campaign_exploration_context(request: TrainingAgentRequest) -> dict[str, Any]:
+    """Return bounded, live Campaign evidence for the next LLM decision."""
+    if not request.campaign_id:
+        return {"campaign_id": None, "rounds": []}
+    experiments = sorted(
+        (
+            item for item in experiment_store.list()
+            if item.campaign_id == request.campaign_id
+        ),
+        key=lambda item: item.round_index,
+    )
+    metric_name = request.experiment_budget.primary_metric
+    rounds: list[dict[str, Any]] = []
+    best_experiment_id: str | None = None
+    best_metric: float | None = None
+    for item in experiments:
+        job = training_job_store.get(item.job_id) if item.job_id else None
+        metric = item.metrics.get(metric_name)
+        if metric is not None and math.isfinite(float(metric)):
+            if best_metric is None or float(metric) > best_metric:
+                best_metric = float(metric)
+                best_experiment_id = item.experiment_id
+        progress = job.progress if job and isinstance(job.progress, dict) else {}
+        rounds.append({
+            "round_index": item.round_index,
+            "experiment_id": item.experiment_id,
+            "status": item.status,
+            "decision": item.decision,
+            "hyper_params": item.hyper_params.model_dump(mode="json"),
+            "metrics": {
+                key: item.metrics.get(key)
+                for key in (metric_name, "map50_95", "recall", "precision")
+                if item.metrics.get(key) is not None
+            },
+            "elapsed_ms": int(job.elapsed_ms) if job else 0,
+            "actual_epochs": progress.get("current_epoch") or progress.get("epoch"),
+            "early_stopped": bool(progress.get("early_stopped")),
+        })
+    return {
+        "campaign_id": request.campaign_id,
+        "primary_metric": metric_name,
+        "best_experiment_id": best_experiment_id,
+        "best_metric": best_metric,
+        "tried_rounds": len(rounds),
+        "rounds": rounds[-8:],
+    }
+
+
+def _compact_discovery_context(
+    discovery_results: dict[str, Any],
+    *,
+    request: TrainingAgentRequest | None = None,
+) -> dict[str, Any]:
     datasets = discovery_results.get("list_dataset_versions", {}).get("datasets", [])
     runtime = discovery_results.get("inspect_training_runtime", {})
     history = discovery_results.get("list_training_history", {})
     quality = discovery_results.get("inspect_dataset_quality", {})
     experiments = history.get("experiments", []) if isinstance(history, dict) else []
+    top_configurations = history.get("top_configurations", []) if isinstance(history, dict) else []
+    if request is not None:
+        top_configurations = [
+            item for item in top_configurations
+            if _history_item_is_policy_compatible(item, request)
+        ]
+        experiments = [
+            item for item in experiments
+            if _history_item_is_policy_compatible(item, request)
+        ]
     return {
         "datasets": [
             {key: item.get(key) for key in ("dataset_id", "sample_count", "classes", "train_count", "val_count")}
@@ -164,7 +277,7 @@ def _compact_discovery_context(discovery_results: dict[str, Any]) -> dict[str, A
             "comparable_experiments": history.get("comparable_experiments", 0) if isinstance(history, dict) else 0,
             "excluded_experiments": history.get("excluded_experiments", 0) if isinstance(history, dict) else 0,
             "best_baseline_experiment_id": history.get("best_baseline_experiment_id") if isinstance(history, dict) else None,
-            "top_configurations": history.get("top_configurations", [])[:5] if isinstance(history, dict) else [],
+            "top_configurations": top_configurations[:5],
             "parameter_effects": history.get("parameter_effects", []) if isinstance(history, dict) else [],
             "failure_reasons": history.get("failure_reasons", []) if isinstance(history, dict) else [],
             "experiments": [
@@ -173,6 +286,10 @@ def _compact_discovery_context(discovery_results: dict[str, Any]) -> dict[str, A
                 if isinstance(item, dict)
             ],
         },
+        "campaign_memory": (
+            _campaign_exploration_context(request)
+            if request is not None else {"campaign_id": None, "rounds": []}
+        ),
     }
 
 
@@ -184,6 +301,53 @@ def _decision_constraints(request: TrainingAgentRequest) -> Any:
             request.experiment_budget.max_total_epochs,
         ),
     })
+
+
+def _proposal_hyper_params(
+    request: TrainingAgentRequest,
+    proposal: dict[str, Any],
+) -> TrainingHyperParams:
+    parsed = _LLMTrainingProposal.model_validate(proposal)
+    return TrainingHyperParams(
+        base_weights=parsed.base_weights,
+        epochs=parsed.epochs,
+        imgsz=parsed.imgsz,
+        batch=parsed.batch,
+        lr0=parsed.lr0,
+        patience=min(parsed.patience, parsed.epochs),
+        device=request.constraints.device,
+        seed=request.constraints.seed,
+        extra=_proposal_training_extra(parsed),
+    )
+
+
+def _flat_proposal_from_hyper_params(
+    dataset_id: str,
+    hyper_params: TrainingHyperParams,
+    rationale: str,
+) -> dict[str, Any]:
+    extra = hyper_params.extra or {}
+    if float(extra.get("mixup") or 0) > 0 or "scale" in extra:
+        augmentation_profile = "small_object"
+    elif float(extra.get("mosaic", 1.0)) <= 0.2:
+        augmentation_profile = "conservative"
+    else:
+        augmentation_profile = "balanced"
+    return {
+        "dataset_id": dataset_id,
+        "base_weights": hyper_params.base_weights,
+        "epochs": hyper_params.epochs,
+        "imgsz": hyper_params.imgsz,
+        "batch": hyper_params.batch,
+        "lr0": hyper_params.lr0,
+        "patience": hyper_params.patience,
+        "optimizer": str(extra.get("optimizer") or "SGD"),
+        "weight_decay": float(extra.get("weight_decay") or 0.0005),
+        "warmup_epochs": float(extra.get("warmup_epochs") or 0.0),
+        "freeze": int(extra.get("freeze") or 0),
+        "augmentation_profile": augmentation_profile,
+        "rationale": rationale,
+    }
 
 
 def _history_guided_candidate(
@@ -200,6 +364,14 @@ def _history_guided_candidate(
     explore because they carry an explicit baseline experiment.
     """
     selected = dict(proposal)
+    if request.benchmark_id:
+        # Epochs are a per-round ceiling governed by metric early stopping,
+        # not a short fixed trial length or an optimization shortcut.
+        selected["epochs"] = request.constraints.max_epochs
+        selected["patience"] = min(
+            max(20, int(selected.get("patience") or 20)),
+            request.constraints.max_epochs,
+        )
     audit: dict[str, Any] = {
         "policy": "history_evidence_reranker_v1",
         "applied": False,
@@ -212,9 +384,59 @@ def _history_guided_candidate(
     if request.planner_strategy != "agent":
         audit["reason"] = f"planner strategy {request.planner_strategy} bypasses the Agent evidence reranker"
         return selected, audit
-    if request.baseline_experiment_id:
+    if request.baseline_experiment_id and request.campaign_id:
+        campaign_history = sorted(
+            experiment_store.list(lambda item: item.campaign_id == request.campaign_id),
+            key=lambda item: item.round_index,
+        )
+        current = next(
+            (
+                item for item in reversed(campaign_history)
+                if item.status == "succeeded" and item.metrics
+            ),
+            None,
+        )
+        if current is not None:
+            used_epochs = sum(
+                item.hyper_params.epochs
+                for item in campaign_history
+                if item.status in {"running", "evaluating", "succeeded"}
+                or (item.status == "failed" and bool(item.metrics))
+            )
+            remaining_epochs = request.experiment_budget.max_total_epochs - used_epochs
+            if remaining_epochs > 0:
+                try:
+                    from backend.app.services.experiments.optimization_controller import (
+                        select_campaign_candidate,
+                    )
+
+                    selection = select_campaign_candidate(
+                        current,
+                        _decision_constraints(request),
+                        remaining_epochs=remaining_epochs,
+                        history=campaign_history,
+                        llm_proposal=_proposal_hyper_params(request, selected),
+                    )
+                    selected = _flat_proposal_from_hyper_params(
+                        str(proposal.get("dataset_id") or current.dataset_id),
+                        selection.candidate,
+                        selection.rationale,
+                    )
+                    audit.update({
+                        "policy": "multi_objective_evidence_controller_v2",
+                        "applied": True,
+                        "mode": selection.mode,
+                        "selected_configuration": dict(selected),
+                        "reason": selection.rationale,
+                        "optimization_selection": selection.model_dump(mode="json"),
+                        "evidence_experiment_ids": selection.comparable_experiment_ids,
+                        "changed_fields": [selection.ranked_candidates[0].changed_group],
+                    })
+                    return selected, audit
+                except (TypeError, ValueError) as exc:
+                    audit["optimizer_fallback"] = f"{exc.__class__.__name__}: {exc}"
         audit["mode"] = "follow_up_exploration"
-        audit["reason"] = "explicit follow-up baseline retained LLM exploration autonomy"
+        audit["reason"] = "insufficient comparable evidence; retained the bounded LLM hypothesis"
         return selected, audit
 
     top_configurations = history.get("top_configurations", []) if isinstance(history, dict) else []
@@ -289,9 +511,9 @@ def _history_guided_candidate(
             "evidence_experiment_ids": experiment_ids,
             "evidence_summary": best,
             "reason": (
-                "selected the highest metric-per-GPU-hour configuration with an identical epoch budget"
+                "在相同训练轮数预算下选择单位 GPU 小时指标最高的配置"
                 if cost_sensitive else
-                "selected the highest confidence-adjusted configuration with an identical epoch budget"
+                "在相同训练轮数预算下选择置信度校正后得分最高的配置"
             ),
             "changed_fields": [
                 key for key in ("base_weights", "epochs", "imgsz", "batch", "lr0", "patience")
@@ -300,9 +522,78 @@ def _history_guided_candidate(
         })
         return selected, audit
 
+    # A fair Agent-vs-control benchmark must begin from the exact registered
+    # control anchor. Otherwise the short budget measures cold-start variance
+    # instead of autonomous optimization quality. The original LLM proposal
+    # remains in the audit trace; rounds 2+ may explore one parameter group.
+    if request.benchmark_id:
+        benchmark_anchor = {
+            "base_weights": "yolo11n.pt",
+            "epochs": request.constraints.max_epochs,
+            "imgsz": 320,
+            "batch": min(8, request.constraints.max_batch),
+            "lr0": 0.01,
+            "patience": min(20, request.constraints.max_epochs),
+            "optimizer": "SGD",
+            "weight_decay": 0.0005,
+            "warmup_epochs": 3.0,
+            "freeze": 0,
+            "augmentation_profile": "balanced",
+        }
+        guarded_fields = [
+            key for key, value in benchmark_anchor.items()
+            if selected.get(key) != value
+        ]
+        selected.update(benchmark_anchor)
+        selected["rationale"] = (
+            "公平基准首轮复现统一控制锚点；后续轮次将依据真实的 mAP50-95、"
+            "Recall 与 GPU 成本，每次只探索一个参数组。"
+        )
+        audit.update({
+            "policy": "fair_benchmark_anchor_v2",
+            "applied": True,
+            "mode": "cold_start_control_replication",
+            "selected_configuration": dict(selected),
+            "reason": "首轮与固定对照使用完全相同的训练配置，隔离优化策略的真实增益",
+            "changed_fields": guarded_fields,
+        })
+        return selected, audit
+
     # At a new evaluation protocol's cold start, the maximum allowed learning
     # rate is an unnecessarily risky boundary choice. Preserve all semantic
     # model/data decisions but fall back to the established YOLO prior.
+    guarded_fields: list[str] = []
+    if request.benchmark_id and str(selected.get("base_weights")) != "yolo11n.pt":
+        selected["base_weights"] = "yolo11n.pt"
+        guarded_fields.append("base_weights")
+    weights = str(selected.get("base_weights") or "").lower()
+    imgsz = int(selected.get("imgsz") or 640)
+    if weights.endswith("n.pt"):
+        efficient_batch = 8 if imgsz <= 320 else 4 if imgsz <= 640 else 2
+    elif weights.endswith("s.pt"):
+        efficient_batch = 4 if imgsz <= 320 else 2
+    else:
+        efficient_batch = 2 if imgsz <= 320 else 1
+    efficient_batch = min(request.constraints.max_batch, efficient_batch)
+    if request.benchmark_id and int(selected.get("batch") or 1) < efficient_batch:
+        selected["batch"] = efficient_batch
+        guarded_fields.append("batch")
+    max_warmup = min(1.0, max(0.0, int(selected.get("epochs") or 1) * 0.25))
+    if request.benchmark_id and float(selected.get("warmup_epochs") or 0) > max_warmup:
+        selected["warmup_epochs"] = max_warmup
+        guarded_fields.append("warmup_epochs")
+    if guarded_fields:
+        selected["rationale"] = (
+            "冷启动采用公平且显存利用率合理的公共锚点；首轮完成后，"
+            "Agent 将依据真实 mAP50-95、Recall 与 GPU 成本自主探索。"
+        )
+        audit.update({
+            "applied": True,
+            "mode": "cold_start_hardware_guard",
+            "selected_configuration": dict(selected),
+            "reason": "统一首轮锚点并避免明显低效的 GPU 配置",
+            "changed_fields": guarded_fields,
+        })
     lr0 = float(selected.get("lr0") or 0)
     if request.benchmark_id and lr0 >= 0.0195:
         selected["lr0"] = 0.01
@@ -311,10 +602,226 @@ def _history_guided_candidate(
             "applied": True,
             "mode": "cold_start_boundary_guard",
             "selected_configuration": dict(selected),
-            "reason": "no comparable evidence supported the maximum learning-rate boundary",
+            "reason": "没有可比证据支持使用学习率上限",
             "changed_fields": ["lr0"],
         })
     return selected, audit
+
+
+def _candidate_fingerprint(payload: dict[str, Any]) -> tuple[Any, ...]:
+    """Build a stable identity for a configuration that can be compared safely."""
+    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    return (
+        payload.get("dataset_id"), payload.get("base_weights"), payload.get("epochs"),
+        payload.get("imgsz"), payload.get("batch"), payload.get("lr0"),
+        payload.get("patience"), payload.get("optimizer", extra.get("optimizer", "SGD")),
+        payload.get("weight_decay", extra.get("weight_decay")),
+        payload.get("warmup_epochs", extra.get("warmup_epochs")),
+        payload.get("freeze", extra.get("freeze", 0)),
+        payload.get("augmentation_profile", extra.get("augmentation_profile", "balanced")),
+    )
+
+
+def _experiment_candidate_payload(item: Any) -> dict[str, Any]:
+    hp = item.hyper_params
+    return {
+        "dataset_id": item.dataset_id,
+        "base_weights": hp.base_weights,
+        "epochs": hp.epochs,
+        "imgsz": hp.imgsz,
+        "batch": hp.batch,
+        "lr0": hp.lr0,
+        "patience": hp.patience,
+        "extra": hp.extra,
+    }
+
+
+def _parameter_effect_scores(history: dict[str, Any] | None) -> dict[str, float]:
+    if not isinstance(history, dict):
+        return {}
+    scores: dict[str, float] = {}
+    for item in history.get("parameter_effects", []):
+        if not isinstance(item, dict) or not item.get("parameter"):
+            continue
+        delta = item.get("average_metric_delta")
+        comparable = int(item.get("comparable_trials") or 0)
+        confounded = int(item.get("confounded_trials") or 0)
+        if delta is None or comparable <= 0:
+            continue
+        confidence = max(0.2, 1.0 - confounded / max(comparable, 1) * 0.5)
+        scores[str(item["parameter"])] = float(delta) * confidence
+    return scores
+
+
+def _novelty_alternatives(
+    request: TrainingAgentRequest,
+    proposal: dict[str, Any],
+    *,
+    previous: list[Any] | None = None,
+    history: dict[str, Any] | None = None,
+) -> list[tuple[str, Any, str]]:
+    current_epochs = int(proposal.get("epochs") or 1)
+    max_epochs = int(_decision_constraints(request).max_epochs)
+    expanded_epochs = min(max_epochs, max(current_epochs + 1, current_epochs * 2))
+    current_batch = int(proposal.get("batch") or 1)
+    max_batch = int(request.constraints.max_batch)
+    current_lr = float(proposal.get("lr0") or 0.01)
+    current_imgsz = int(proposal.get("imgsz") or 320)
+    current_optimizer = proposal.get("optimizer", "SGD")
+    current_weight_decay = float(proposal.get("weight_decay") or 0.0005)
+    current_warmup = float(proposal.get("warmup_epochs") or min(3.0, current_epochs))
+    current_freeze = int(proposal.get("freeze") or 0)
+    current_augmentation = proposal.get("augmentation_profile", "balanced")
+    previous = previous or []
+    latest = previous[-1] if previous else None
+    latest_job = (
+        training_job_store.get(latest.job_id)
+        if latest is not None and getattr(latest, "job_id", None) else None
+    )
+    latest_progress = (
+        latest_job.progress
+        if latest_job is not None and isinstance(latest_job.progress, dict) else {}
+    )
+    early_stopped = bool(latest_progress.get("early_stopped"))
+    latest_metrics = getattr(latest, "metrics", {}) if latest is not None else {}
+    precision = latest_metrics.get("precision")
+    recall = latest_metrics.get("recall")
+    recall_pressure = (
+        precision is not None and recall is not None
+        and float(precision) - float(recall) >= 0.08
+    )
+    false_positive_pressure = (
+        precision is not None and recall is not None
+        and float(recall) - float(precision) >= 0.08
+    )
+    effects = _parameter_effect_scores(history)
+    alternatives: list[tuple[float, str, Any, str]] = []
+
+    def add(field: str, value: Any, base_score: float, reason: str) -> None:
+        alternatives.append((base_score + effects.get(field, 0.0), field, value, reason))
+
+    if recall_pressure and current_augmentation != "small_object":
+        add("augmentation_profile", "small_object", 1.2, "召回率低于精确率，优先增强小目标和困难正样本")
+    if false_positive_pressure and current_augmentation != "conservative":
+        add("augmentation_profile", "conservative", 1.2, "精确率低于召回率，优先使用保守增强控制误报")
+    if recall_pressure and current_imgsz < 640:
+        add("imgsz", 640, 1.0, "召回率偏低，提升输入分辨率以保留目标细节")
+    if not early_stopped:
+        for value in (expanded_epochs, max_epochs):
+            if value != current_epochs:
+                add("epochs", value, 0.85, "训练未早停，扩大训练预算验证继续收敛")
+    elif int(proposal.get("patience") or 1) < current_epochs:
+        add(
+            "patience",
+            min(current_epochs, int(proposal.get("patience") or 1) + 2),
+            0.5,
+            "训练发生早停，延长耐心值验证是否过早终止",
+        )
+    for value in (0.01, 0.005, 0.015, 0.02):
+        if value != current_lr:
+            add("lr0", value, 0.75, "探索更稳健的初始学习率")
+    add(
+        "optimizer",
+        "AdamW" if current_optimizer == "SGD" else "SGD",
+        0.7,
+        "切换优化器以验证不同收敛与正则化行为",
+    )
+    for value in (4, 16, 8, 2, max_batch):
+        if value <= max_batch and value != current_batch:
+            cost_penalty = 0.35 if value <= 2 else 0.0
+            add("batch", value, 0.65 - cost_penalty, "探索吞吐、梯度噪声与泛化之间的平衡")
+    for value in (0.001, 0.0001, 0.0005):
+        if value != current_weight_decay:
+            add("weight_decay", value, 0.6, "调整权重衰减以控制欠拟合或过拟合")
+    for value in (2.0, 1.0, 3.0, 0.0):
+        if value <= current_epochs and value != current_warmup:
+            add("warmup_epochs", value, 0.55, "调整预热长度以改善早期收敛")
+    if current_freeze != 0:
+        add("freeze", 0, 0.5, "解除冻结以允许完整特征适配")
+    else:
+        add("freeze", 5, 0.4, "冻结浅层特征以测试小数据场景的稳定性")
+    for value in (320, 640, 960):
+        if value != current_imgsz:
+            add("imgsz", value, 0.45, "探索输入分辨率对定位质量与成本的影响")
+    if current_augmentation != "balanced":
+        add("augmentation_profile", "balanced", 0.4, "回到均衡增强建立可比较对照")
+    if not request.constraints.preferred_model:
+        approved_weights = load_training_decision_space().parameters["base_weights"].values
+        preferred_order = [
+            value for value in ("yolo11n.pt", "yolo11s.pt", "yolov8n.pt", "yolov8s.pt")
+            if value in approved_weights and value != proposal.get("base_weights")
+        ]
+        for value in preferred_order:
+            add("base_weights", value, 0.35, "探索经批准的相邻模型容量与特征表达能力")
+
+    alternatives.sort(key=lambda item: item[0], reverse=True)
+    return [(field, value, reason) for _, field, value, reason in alternatives]
+
+
+def _ensure_campaign_novelty(
+    request: TrainingAgentRequest,
+    proposal: dict[str, Any],
+    history: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Prevent a Campaign from spending a round on an identical configuration.
+
+    The mutation is deliberately small and validated by the same decision-space
+    contract as the LLM output. This preserves autonomy while making repeated
+    fixed-seed proposals useful experiments instead of duplicate measurements.
+    """
+    if not request.campaign_id or request.planner_strategy != "agent":
+        return dict(proposal), {"applied": False, "reason": "novelty guard not applicable"}
+    previous = [
+        item for item in experiment_store.list()
+        if item.campaign_id == request.campaign_id and item.hyper_params
+    ]
+    if not previous:
+        return dict(proposal), {"applied": False, "reason": "first campaign configuration"}
+    tried = {_candidate_fingerprint(_experiment_candidate_payload(item)) for item in previous}
+    if _candidate_fingerprint(proposal) not in tried:
+        return dict(proposal), {"applied": False, "reason": "candidate is novel"}
+
+    selected = dict(proposal)
+    # The first valid unseen single-group change wins.
+    for field, value, selection_reason in _novelty_alternatives(
+        request,
+        selected,
+        previous=previous,
+        history=history,
+    ):
+        candidate = dict(selected)
+        candidate[field] = value
+        if field == "epochs":
+            candidate["patience"] = min(int(candidate.get("patience") or value), int(value))
+        try:
+            validate_decision(
+                {"dataset_id": candidate.get("dataset_id"), "base_weights": candidate.get("base_weights"),
+                 "epochs": candidate.get("epochs"), "imgsz": candidate.get("imgsz"),
+                 "batch": candidate.get("batch"), "lr0": candidate.get("lr0"),
+                 "patience": candidate.get("patience"),
+                 **{key: candidate[key] for key in (
+                     "optimizer", "weight_decay", "warmup_epochs", "freeze", "augmentation_profile"
+                 ) if key in candidate}},
+                constraints=_decision_constraints(request),
+                dataset_ids=_decision_candidate_ids(request),
+            )
+        except (TypeError, ValueError):
+            continue
+        if _candidate_fingerprint(candidate) in tried:
+            continue
+        candidate["rationale"] = f"检测到当前 Campaign 已尝试该配置，改动 {field} 以获得新的可比较证据"
+        return candidate, {
+            "applied": True,
+            "reason": "duplicate candidate redirected to an unseen bounded configuration",
+            "changed_group": field,
+            "selection_reason": selection_reason,
+            "parameter_effect_scores": _parameter_effect_scores(history),
+            "previous_experiments": [item.experiment_id for item in previous],
+            "selected_configuration": dict(candidate),
+        }
+    raise ValueError(
+        "Campaign candidate repeated an existing configuration and no unseen valid parameter group remains"
+    )
 
 
 def _compact_final_contract(request: TrainingAgentRequest) -> dict[str, Any]:
@@ -453,6 +960,12 @@ class _LLMTrainingProposal(BaseModel):
     augmentation_profile: str = "balanced"
     rationale: str = Field(min_length=1, max_length=240)
 
+    @model_validator(mode="after")
+    def require_chinese_rationale(self) -> "_LLMTrainingProposal":
+        if not _contains_chinese(self.rationale):
+            raise ValueError("rationale 必须使用中文")
+        return self
+
 
 def _proposal_training_extra(proposal: _LLMTrainingProposal) -> dict[str, Any]:
     profiles: dict[str, dict[str, Any]] = {
@@ -477,6 +990,17 @@ class _LLMTrainingReview(BaseModel):
     risks: list[str] = Field(default_factory=list, max_length=6)
     next_actions: list[str] = Field(default_factory=list, max_length=6)
     ready_for_review: bool = False
+
+    @model_validator(mode="after")
+    def require_chinese_review(self) -> "_LLMTrainingReview":
+        fields = [self.headline, *self.strengths, *self.risks, *self.next_actions]
+        if any(text.strip() and not _contains_chinese(text) for text in fields):
+            raise ValueError("headline、strengths、risks 和 next_actions 必须全部使用中文")
+        return self
+
+
+def _contains_chinese(value: str) -> bool:
+    return any("\u4e00" <= character <= "\u9fff" for character in str(value))
 
 
 def _llm_refine_plan(
@@ -516,7 +1040,7 @@ def _llm_refine_plan(
         "Use structured_experiment_memory as evidence: prefer repeatable positive parameter effects, "
         "treat confounded trials as weak evidence, and avoid recorded failure causes. "
         "Allowed base_weights are yolov8n.pt, yolov8s.pt, yolov8m.pt, yolo11n.pt, yolo11s.pt, and yolo11m.pt. "
-        "Never invent paths or datasets."
+        "Never invent paths or datasets. The rationale field must be written in concise Chinese; all model decision explanations must use Chinese."
     )
     human_prompt = json.dumps({
         "task": request.task,
@@ -604,7 +1128,7 @@ def build_training_plan(
     calls.append(hp_call)
     emit("stage", {"key": "baseline", "label": "已生成确定性参数基线"})
     planner = "deterministic"
-    planner_rationale = "Deterministic fallback based on dataset size and runtime capacity."
+    planner_rationale = "根据数据集规模和当前运行资源采用确定性保守方案。"
     planner_trace: dict[str, Any] = {
         "provider": "deterministic",
         "validation": "not_requested" if not request.use_llm_planner else "pending",
@@ -626,8 +1150,8 @@ def build_training_plan(
         hp.seed = request.constraints.seed
         planner = f"{'benchmark' if request.benchmark_id else 'optimizer'}-{request.planner_strategy}"
         planner_rationale = (
-            f"Fair benchmark candidate supplied by {request.planner_strategy}; "
-            "the same registered decision-space validation is enforced."
+            f"由 {request.planner_strategy} 提供公平对照候选方案，"
+            "并使用与自主决策相同的已注册参数空间完成校验。"
         )
         planner_trace = {**validation, "provider": request.planner_strategy, "benchmark_id": request.benchmark_id}
         calls.append(_record(
@@ -691,10 +1215,10 @@ def build_training_plan(
         planner_rationale=planner_rationale,
         planner_trace=planner_trace,
         safeguards=[
-            "dataset task and non-empty splits validated",
-            "hyperparameters clamped by request constraints",
-            "deterministic seed recorded",
-            "production promotion requires a separate review step",
+            "已确认数据集任务匹配且训练、验证划分非空",
+            "所有训练参数均受用户约束和决策空间限制",
+            "已记录随机种子以支持结果复现",
+            "进入发布流程前必须通过独立评估门禁",
         ],
     )
     emit("stage", {"key": "complete", "label": "训练方案已完成"})
@@ -732,37 +1256,38 @@ def analyze_training_job(job: TrainingJob) -> TrainingResultAnalysis:
     risks: list[str] = []
     actions: list[str] = []
     if job.status in {"failed", "cancelled"}:
-        risks.append(job.error_message or job.error or ("training was cancelled" if job.status == "cancelled" else "training failed without an error message"))
-        actions.extend(["inspect the training log and data.yaml", "verify labels, class indices, and device availability", "retry only after the root cause is fixed"])
-        headline = "Training was cancelled." if job.status == "cancelled" else "Training failed and requires intervention."
+        raw_error = job.error_message or job.error
+        risks.append(f"训练错误：{raw_error}" if raw_error else ("训练已取消" if job.status == "cancelled" else "训练失败但没有记录明确错误信息"))
+        actions.extend(["检查训练日志和 data.yaml", "核对标注、类别索引和训练设备是否可用", "定位并修复根因后再重新训练"])
+        headline = "训练已取消。" if job.status == "cancelled" else "训练失败，需要人工处理。"
         return TrainingResultAnalysis(job_id=job.job_id, status=job.status, headline=headline, normalized_metrics=metrics, risks=risks, next_actions=actions)
     if job.status in {"pending", "running"}:
-        return TrainingResultAnalysis(job_id=job.job_id, status=job.status, headline="Training is still in progress.", normalized_metrics=metrics, next_actions=["poll the job again after more epochs complete"])
+        return TrainingResultAnalysis(job_id=job.job_id, status=job.status, headline="训练仍在进行中。", normalized_metrics=metrics, next_actions=["等待更多训练轮次完成后再次读取结果"])
     precision, recall = metrics.get("precision"), metrics.get("recall")
     map50 = metrics.get("map50")
     if map50 is not None and map50 >= 0.8:
-        strengths.append(f"mAP50 is strong at {map50:.3f}")
+        strengths.append(f"mAP50 达到 {map50:.3f}，当前检测能力较好")
     elif map50 is not None:
-        risks.append(f"mAP50 is only {map50:.3f}")
-        actions.append("inspect per-class AP and add hard examples for weak classes")
+        risks.append(f"mAP50 仅为 {map50:.3f}，整体检测能力仍需提升")
+        actions.append("检查各类别 AP，并为薄弱类别补充困难样本")
     if precision is not None and recall is not None:
         if precision - recall > 0.12:
-            risks.append("recall trails precision, indicating likely false-negative pressure")
-            actions.append("add missed positives and review confidence/augmentation settings")
+            risks.append("召回率明显低于精确率，存在较高漏检风险")
+            actions.append("补充漏检正样本，并复核置信度与数据增强设置")
         elif recall - precision > 0.12:
-            risks.append("precision trails recall, indicating likely false-positive pressure")
-            actions.append("mine hard negatives and review confusing backgrounds")
+            risks.append("精确率明显低于召回率，存在较高误报风险")
+            actions.append("挖掘困难负样本，并检查容易混淆的背景")
         else:
-            strengths.append("precision and recall are reasonably balanced")
+            strengths.append("精确率与召回率较为均衡")
     if not metrics:
-        risks.append("no recognized Ultralytics metrics were found")
-        actions.append("verify results.csv and metrics artifact collection")
-    actions.extend(["evaluate best.pt on a locked holdout set", "compare against the current baseline before promotion"])
-    ready = job.status == "succeeded" and bool(metrics) and not any("no recognized" in risk for risk in risks)
+        risks.append("未读取到可识别的 Ultralytics 训练指标")
+        actions.append("检查 results.csv 和指标产物采集是否完整")
+    actions.extend(["使用锁定的独立验证集评估 best.pt", "进入发布前与当前历史基线进行对比"])
+    ready = job.status == "succeeded" and bool(metrics) and not any("未读取到" in risk for risk in risks)
     return TrainingResultAnalysis(
         job_id=job.job_id,
         status=job.status,
-        headline="Training completed; holdout review is required before promotion." if ready else "Training completed with quality risks to review.",
+        headline="训练已完成，进入发布前需要通过独立验证。" if ready else "训练已完成，但仍有质量风险需要复核。",
         normalized_metrics=metrics,
         strengths=strengths,
         risks=risks,
@@ -885,7 +1410,7 @@ def _validated_tool_plan(request: TrainingAgentRequest, args: dict[str, Any]) ->
     plan = TrainingPlan(
         task=request.task,
         objective=request.objective,
-        dataset=DatasetDecision(dataset_id=dataset.dataset_id, score=100, reasons=["selected through native LLM tool calling"]),
+        dataset=DatasetDecision(dataset_id=dataset.dataset_id, score=100, reasons=["由大模型通过原生工具调用自主选择"]),
         hyper_params=hp,
         model_name=f"{Path(hp.base_weights).stem}_{request.task}_agent",
         planner="ollama-native-tools",
@@ -896,7 +1421,7 @@ def _validated_tool_plan(request: TrainingAgentRequest, args: dict[str, Any]) ->
             "protocol": "native_tool_calling",
             **validation_evidence,
         },
-        safeguards=["approved YOLO weights only", "dataset and task validated", "user limits enforced", "production promotion remains separate"],
+        safeguards=["仅允许已批准的 YOLO 权重", "已验证数据集与任务匹配", "已执行用户资源上限", "生产发布由独立门禁控制"],
     )
     return dataset, plan
 
@@ -927,6 +1452,8 @@ def _run_json_contract_training_tools(
     request: TrainingAgentRequest,
     llm: Any,
     on_event: Callable[[str, dict[str, Any]], None] | None,
+    discovery_provider: Callable[[str, dict[str, Any]], Any] | None = None,
+    context_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[TrainingPlan, TrainingJob | None, list[ToolCallRecord]]:
     """Run mandatory read-only discovery, then make one bounded LLM decision."""
     emit = on_event or (lambda _event, _payload: None)
@@ -940,6 +1467,8 @@ def _run_json_contract_training_tools(
             "native_tool_call_attempted": False,
             "controlled_discovery": True,
         },
+        origin="system",
+        execution_source="internal",
     )]
     discovery_results: dict[str, Any] = {}
     discovery_specs = (
@@ -950,7 +1479,10 @@ def _run_json_contract_training_tools(
     )
     try:
         for name, arguments in discovery_specs:
-            if name == "list_dataset_versions":
+            tool_started = time.perf_counter()
+            if discovery_provider is not None:
+                result = discovery_provider(name, arguments)
+            elif name == "list_dataset_versions":
                 datasets = []
                 for item in dataset_version_store.list():
                     usable, problems = _dataset_usable(item)
@@ -981,7 +1513,16 @@ def _run_json_contract_training_tools(
                     raise ValueError("no dataset is available for training history lookup")
                 result = _history_for_request(request, requested)
             discovery_results[name] = result
-            records.append(_record(name, arguments, _tool_result_summary(name, result), result=result))
+            records.append(_record(
+                name,
+                arguments,
+                _tool_result_summary(name, result),
+                result=result,
+                origin="runtime_controlled",
+                execution_source="harness_cassette" if discovery_provider is not None else "live",
+                decision_turn=1,
+                latency_ms=int((time.perf_counter() - tool_started) * 1000),
+            ))
             emit("tool", {"name": name, "arguments": arguments, "outcome": "succeeded", "result": result})
     except Exception as exc:
         error = f"{exc.__class__.__name__}: {exc}"
@@ -991,11 +1532,15 @@ def _run_json_contract_training_tools(
             outcome="failed",
             summary=error,
             result={"error": error},
+            origin="runtime_controlled",
+            execution_source="harness_cassette" if discovery_provider is not None else "live",
+            decision_turn=1,
+            latency_ms=int((time.perf_counter() - tool_started) * 1000),
         ))
         emit("tool", {"name": name, "arguments": arguments, "outcome": "failed", "result": {"error": error}})
         raise TrainingToolExecutionError(error, records) from exc
 
-    emit("stage", {"key": "tool_reasoning", "label": "LLM is selecting one bounded training configuration"})
+    emit("stage", {"key": "tool_reasoning", "label": "大模型正在选择受约束的训练配置"})
     recovery_validation: dict[str, Any] = {}
 
     def validate_proposal(value: Any) -> None:
@@ -1011,35 +1556,66 @@ def _run_json_contract_training_tools(
         recovery_validation.update(evidence)
 
     try:
-        proposal, invocation = llm.invoke_json(
-            "/no_think\nYou are a policy-constrained YOLO experiment planner. Return only one complete flat JSON training configuration. Use the verified discovery evidence and never invent datasets, weights, or metrics.",
-            (
+        system_prompt = (
+            "/no_think\nYou are a policy-constrained YOLO experiment planner. "
+            "Return only one complete flat JSON training configuration. Use the verified discovery evidence "
+            "and never invent datasets, weights, or metrics. Read campaign_memory before proposing a follow-up: "
+            "do not repeat a tried configuration, diagnose mAP50-95/recall/precision trade-offs and early stopping, "
+            "and prefer one falsifiable parameter-group change with a favorable quality-versus-GPU-cost hypothesis. "
+            "The rationale field must be concise Chinese."
+        )
+        human_prompt = (
                 f"Task: {request.task}\nObjective: {request.objective}\nMode: {request.mode}\n"
-                f"Verified discovery: {json.dumps(_compact_discovery_context(discovery_results), ensure_ascii=False)}\n"
+                f"Verified discovery: {json.dumps(_compact_discovery_context(discovery_results, request=request), ensure_ascii=False)}\n"
                 f"Allowed field contract: {json.dumps(_compact_final_contract(request), ensure_ascii=False)}\n"
-                "Choose the complete core configuration and, when evidence supports it, optimizer, weight_decay, warmup_epochs, freeze, and augmentation_profile. Add a concise falsifiable rationale."
-            ),
-            retry_prompt=(
+                "Choose the complete core configuration and actively consider lr0, imgsz, optimizer, "
+                "weight_decay, warmup_epochs, freeze, and augmentation_profile instead of changing only epochs or batch. "
+                "Seek a Pareto improvement in mAP50-95 and recall without ignoring elapsed GPU cost. "
+                "Add a concise, falsifiable Chinese rationale."
+            )
+        retry_prompt = (
                 "Return only the required flat fields and obey every numeric bound. "
-                "Do not wrap the configuration in another object."
-            ),
+                "Do not wrap the configuration in another object. The rationale must be written in Chinese."
+            )
+        response_schema = final_action_schema(
+            constraints=_decision_constraints(request),
+            dataset_ids=_decision_candidate_ids(request),
+        )
+        if context_sink is not None:
+            context_sink(sanitize_context({
+                "protocol": "json_contract",
+                "system_prompt": system_prompt,
+                "human_prompt": human_prompt,
+                "retry_prompt": retry_prompt,
+                "response_schema": response_schema,
+            }))
+        proposal, invocation = llm.invoke_json(
+            system_prompt,
+            human_prompt,
+            retry_prompt=retry_prompt,
             max_attempts=3,
             validator=validate_proposal,
-            response_schema=final_action_schema(
-                constraints=_decision_constraints(request),
-                dataset_ids=_decision_candidate_ids(request),
-            ),
+            response_schema=response_schema,
         )
         ranked_args, ranking = _history_guided_candidate(
             request,
             dict(proposal),
             discovery_results.get("list_training_history"),
         )
+        ranked_args, novelty = _ensure_campaign_novelty(
+            request,
+            ranked_args,
+            discovery_results.get("list_training_history"),
+        )
+        ranking["novelty_guard"] = novelty
         records.append(_record(
             "rank_training_candidate",
             {"proposal": proposal, "primary_metric": request.experiment_budget.primary_metric},
             ranking["reason"],
             result=ranking,
+            origin="policy",
+            execution_source="internal",
+            decision_turn=1,
         ))
         emit("tool", {
             "name": "rank_training_candidate",
@@ -1076,7 +1652,15 @@ def _run_json_contract_training_tools(
             }
         else:
             result = {"accepted": True, "plan": plan.model_dump(mode="json")}
-        records.append(_record(action_name, dict(ranked_args), _tool_result_summary(action_name, result), result=result))
+        records.append(_record(
+            action_name,
+            dict(ranked_args),
+            _tool_result_summary(action_name, result),
+            result=result,
+            origin="llm_json_contract",
+            execution_source="internal",
+            decision_turn=1,
+        ))
         emit("decision", {"plan": plan.model_dump(mode="json")})
         emit("tool", {
             "name": action_name,
@@ -1095,6 +1679,9 @@ def _run_json_contract_training_tools(
             outcome="failed",
             summary=error,
             result={"error": error},
+            origin="llm_json_contract",
+            execution_source="internal",
+            decision_turn=1,
         ))
         raise TrainingToolExecutionError(error, records) from exc
 
@@ -1103,10 +1690,16 @@ def _run_native_training_tools(
     request: TrainingAgentRequest,
     submitter: Callable[[SubmitTrainingRequest], TrainingJob],
     on_event: Callable[[str, dict[str, Any]], None] | None,
+    discovery_provider: Callable[[str, dict[str, Any]], Any] | None = None,
+    context_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[TrainingPlan, TrainingJob | None, list[ToolCallRecord]]:
     llm = build_training_planner_llm()
     if _planner_tool_call_mode(llm) == "json_contract":
-        return _run_json_contract_training_tools(request, llm, on_event)
+        return _run_json_contract_training_tools(
+            request, llm, on_event,
+            discovery_provider=discovery_provider,
+            context_sink=context_sink,
+        )
     tools = _training_tool_schemas(request)
     action_name = "submit_yolo_training" if request.mode == "execute" else "finalize_training_plan"
     emit = on_event or (lambda _event, _payload: None)
@@ -1121,10 +1714,13 @@ def _run_native_training_tools(
             "Prefer larger images when small objects dominate, avoid blocked datasets, and treat severe class imbalance as a data risk. "
             "If a baseline exists, return a coherent full training configuration and state a falsifiable hypothesis. "
             "Use history.parameter_effects as empirical evidence, discount confounded trials, and avoid history.failure_reasons. "
+            "Read history.campaign_memory before every follow-up. Never repeat a tried full configuration; diagnose "
+            "mAP50-95, recall, precision, early stopping, and elapsed cost, then prefer one falsifiable parameter-group change. "
             "Use only history.experiments and history.top_configurations as comparable metric evidence; excluded experiments are audit counts, not optimization evidence. "
             "Prefer the highest confidence-adjusted same-budget configuration unless you are running an explicit follow-up hypothesis. "
             "You may change multiple parameters together when the runtime, dataset, or objective justifies it. "
-            "Use only tool calls; do not merely describe what should be done."
+            "Use only tool calls; do not merely describe what should be done. "
+            "All decision rationales and user-facing conclusions must be written in Chinese."
         )),
         HumanMessage(content=json.dumps({
             "task": request.task,
@@ -1142,15 +1738,27 @@ def _run_native_training_tools(
     final_recovery_kind: str | None = None
     submitted: TrainingJob | None = None
     for turn in range(8):
-        emit("stage", {"key": "tool_reasoning", "label": f"LLM tool-calling turn {turn + 1}"})
+        call_origins: dict[str, str] = {}
+        emit("stage", {"key": "tool_reasoning", "label": f"大模型第 {turn + 1} 轮工具决策"})
+        if context_sink is not None:
+            context_sink(sanitize_context({
+                "protocol": "native_tools",
+                "turn": turn + 1,
+                "messages": serialize_messages(messages),
+                "tool_schemas": tools,
+            }))
         response = llm.invoke_tool_step(messages, tools)
         messages.append(response)
         calls = list(getattr(response, "tool_calls", None) or [])
+        for call in calls:
+            call_origins[str(call.get("id") or "")] = "llm_native"
         if not calls:
             content = _response_text(response)
             final_name = action_name if len(inspected) == len(_REQUIRED_TRAINING_DISCOVERY) else None
             calls = _recover_tool_calls_from_text(content, final_action=final_name)
             if calls:
+                for call in calls:
+                    call_origins[str(call.get("id") or "")] = "llm_content_recovery"
                 if any(str(call.get("name")) == action_name for call in calls):
                     final_recovery_kind = "content_json"
                 messages[-1] = AIMessage(content="", tool_calls=calls)
@@ -1165,6 +1773,9 @@ def _run_native_training_tools(
                         "recovery": "content_json",
                         "native_tool_call": False,
                     },
+                    origin="protocol_recovery",
+                    execution_source="internal",
+                    decision_turn=turn + 1,
                 ))
                 emit("tool", {
                     "name": "training_agent_protocol",
@@ -1190,6 +1801,9 @@ def _run_native_training_tools(
                     outcome="skipped",
                     summary="protocol adapter detected the missing native tool call and started bounded recovery",
                     result=protocol_result,
+                    origin="protocol_recovery",
+                    execution_source="internal",
+                    decision_turn=turn + 1,
                 ))
                 emit("tool", {
                     "name": "training_agent_protocol",
@@ -1210,6 +1824,7 @@ def _run_native_training_tools(
                         for name in _REQUIRED_TRAINING_DISCOVERY
                         if name in missing
                     ]
+                    call_origins.update({str(call["id"]): "protocol_recovery" for call in calls})
                     messages[-1] = AIMessage(content="", tool_calls=calls)
                     records.append(ToolCallRecord(
                         tool="training_agent_protocol_recovery",
@@ -1220,6 +1835,9 @@ def _run_native_training_tools(
                             "recovery": "mandatory_discovery",
                             "recovered_calls": [call["name"] for call in calls],
                         },
+                        origin="protocol_recovery",
+                        execution_source="internal",
+                        decision_turn=turn + 1,
                     ))
                     emit("tool", {
                         "name": "training_agent_protocol_recovery",
@@ -1236,7 +1854,7 @@ def _run_native_training_tools(
                         raise TrainingToolExecutionError("training agent returned no tool call and structured recovery is unavailable", records)
                     try:
                         response_schema = final_action_schema(constraints=_decision_constraints(request), dataset_ids=_decision_candidate_ids(request))
-                        discovery_context = _compact_discovery_context(discovery_results)
+                        discovery_context = _compact_discovery_context(discovery_results, request=request)
                         recovery_validation: dict[str, Any] = {}
 
                         def validate_recovery(value: Any) -> None:
@@ -1253,25 +1871,42 @@ def _run_native_training_tools(
                             recovery_validation.clear()
                             recovery_validation.update(evidence)
 
-                        proposal, invocation = invoke_json(
-                            "/no_think\nYou are selecting one bounded YOLO experiment. Return only the flat training-configuration object required by the supplied JSON Schema. Never copy the evidence wrapper and never add commentary.",
-                            (
+                        system_prompt = "/no_think\nYou are selecting one bounded YOLO experiment. Return only the flat training-configuration object required by the supplied JSON Schema. Never copy the evidence wrapper and never add commentary. The rationale field must be written in Chinese."
+                        human_prompt = (
                                 f"Task: {request.task}\nObjective: {request.objective}\nMode: {request.mode}\n"
                                 f"User limits: {json.dumps(request.constraints.model_dump(mode='json'), ensure_ascii=False)}\n"
                                 f"Verified evidence: {json.dumps(discovery_context, ensure_ascii=False)}\n"
                                 f"Allowed field contract: {json.dumps(_compact_final_contract(request), ensure_ascii=False)}\n"
-                                "Choose one dataset and one complete parameter set. Return the flat object now."
-                            ),
-                            retry_prompt=(
+                                "Choose one dataset and one complete parameter set. Return the flat object now and write rationale in Chinese."
+                            )
+                        retry_prompt = (
                                 "The previous object did not match the schema. Return only the required flat fields: "
                                 "dataset_id, base_weights, epochs, imgsz, batch, lr0, patience, rationale; optional strategy fields must also follow the schema. "
-                                "Use the exact numeric bounds from the field contract and keep rationale under 240 characters."
-                            ),
+                                "Use the exact numeric bounds from the field contract, write rationale in Chinese, and keep it under 240 characters."
+                            )
+                        if context_sink is not None:
+                            context_sink(sanitize_context({
+                                "protocol": "validated_json_recovery",
+                                "turn": turn + 1,
+                                "system_prompt": system_prompt,
+                                "human_prompt": human_prompt,
+                                "retry_prompt": retry_prompt,
+                                "response_schema": response_schema,
+                            }))
+                        proposal, invocation = invoke_json(
+                            system_prompt,
+                            human_prompt,
+                            retry_prompt=retry_prompt,
                             max_attempts=3,
                             validator=validate_recovery,
                             response_schema=response_schema,
                         )
-                        calls = [{"id": f"json_fallback_{turn}_{action_name}", "name": action_name, "args": dict(proposal)}]
+                        calls = [{
+                            "id": f"json_fallback_{turn}_{action_name}",
+                            "name": action_name,
+                            "args": dict(proposal),
+                        }]
+                        call_origins[str(calls[0]["id"])] = "llm_json_recovery"
                         final_recovery_kind = "validated_json"
                         messages[-1] = AIMessage(content="", tool_calls=calls)
                         records.append(ToolCallRecord(
@@ -1285,6 +1920,9 @@ def _run_native_training_tools(
                                 "proposal": proposal,
                                 "validation_evidence": recovery_validation,
                             },
+                            origin="protocol_recovery",
+                            execution_source="internal",
+                            decision_turn=turn + 1,
                         ))
                         emit("tool", {
                             "name": "training_agent_protocol_recovery",
@@ -1294,7 +1932,16 @@ def _run_native_training_tools(
                         })
                     except Exception as exc:
                         error = f"{exc.__class__.__name__}: {exc}"
-                        records.append(ToolCallRecord(tool="training_agent_protocol_recovery", arguments={"turn": turn + 1, "recovery": "validated_json"}, outcome="failed", summary=error, result={"error": error}))
+                        records.append(ToolCallRecord(
+                            tool="training_agent_protocol_recovery",
+                            arguments={"turn": turn + 1, "recovery": "validated_json"},
+                            outcome="failed",
+                            summary=error,
+                            result={"error": error},
+                            origin="protocol_recovery",
+                            execution_source="internal",
+                            decision_turn=turn + 1,
+                        ))
                         raise TrainingToolExecutionError("training agent returned no tool call and structured recovery failed", records) from exc
         # Providers are allowed to return several calls in one assistant
         # message.  Treat the set as a tiny dependency graph: all read-only
@@ -1315,8 +1962,13 @@ def _run_native_training_tools(
             name = str(call.get("name"))
             args = dict(call.get("args") or {})
             call_id = str(call.get("id") or f"tool_{turn}_{name}")
+            call_origin = call_origins.get(call_id, "llm_native")
+            tool_started = time.perf_counter()
             try:
-                if name == "list_dataset_versions":
+                if name in set(_REQUIRED_TRAINING_DISCOVERY) and discovery_provider is not None:
+                    result = discovery_provider(name, args)
+                    inspected.add(name)
+                elif name == "list_dataset_versions":
                     payload = []
                     for item in dataset_version_store.list():
                         usable, problems = _dataset_usable(item)
@@ -1368,11 +2020,20 @@ def _run_native_training_tools(
                         args,
                         discovery_results.get("list_training_history"),
                     )
+                    ranked_args, novelty = _ensure_campaign_novelty(
+                        request,
+                        ranked_args,
+                        discovery_results.get("list_training_history"),
+                    )
+                    ranking["novelty_guard"] = novelty
                     records.append(_record(
                         "rank_training_candidate",
                         {"proposal": args, "primary_metric": request.experiment_budget.primary_metric},
                         ranking["reason"],
                         result=ranking,
+                        origin="policy",
+                        execution_source="internal",
+                        decision_turn=turn + 1,
                     ))
                     emit("tool", {
                         "name": "rank_training_candidate",
@@ -1409,7 +2070,22 @@ def _run_native_training_tools(
                     final_plan = candidate_plan
                 else:
                     raise ValueError(f"unknown training tool: {name}")
-                records.append(_record(name, args, _tool_result_summary(name, result), result=result))
+                records.append(_record(
+                    name,
+                    args,
+                    _tool_result_summary(name, result),
+                    result=result,
+                    origin=call_origin,
+                    execution_source=(
+                        "harness_cassette"
+                        if name in set(_REQUIRED_TRAINING_DISCOVERY) and discovery_provider is not None
+                        else "live" if name in set(_REQUIRED_TRAINING_DISCOVERY)
+                        else "internal"
+                    ),
+                    decision_turn=turn + 1,
+                    call_id=call_id,
+                    latency_ms=int((time.perf_counter() - tool_started) * 1000),
+                ))
                 if name in set(_REQUIRED_TRAINING_DISCOVERY):
                     discovery_results[name] = result
                 messages.append(ToolMessage(content=json.dumps(result, ensure_ascii=False), tool_call_id=call_id))
@@ -1427,12 +2103,55 @@ def _run_native_training_tools(
                     emit("reasoning", {"node": "decision", "summary": candidate_plan.planner_rationale, "sources": evidence_sources.copy(), "observations": [f"数据集={candidate_plan.dataset.dataset_id}", f"权重={candidate_plan.hyper_params.base_weights}", f"epochs={candidate_plan.hyper_params.epochs}", f"batch={candidate_plan.hyper_params.batch}"], "evidence": candidate_plan.model_dump(mode="json")})
             except Exception as exc:
                 error = {"error": f"{exc.__class__.__name__}: {exc}"}
-                records.append(ToolCallRecord(tool=name, arguments=args, outcome="failed", summary=error["error"], result=error))
+                records.append(ToolCallRecord(
+                    tool=name,
+                    arguments=args,
+                    outcome="failed",
+                    summary=error["error"],
+                    result=error,
+                    origin=call_origin,
+                    execution_source=(
+                        "harness_cassette"
+                        if name in set(_REQUIRED_TRAINING_DISCOVERY) and discovery_provider is not None
+                        else "live" if name in set(_REQUIRED_TRAINING_DISCOVERY)
+                        else "internal"
+                    ),
+                    decision_turn=turn + 1,
+                    call_id=call_id,
+                    latency_ms=int((time.perf_counter() - tool_started) * 1000),
+                ))
                 emit("tool", {"name": name, "arguments": args, "outcome": "failed", "result": error, **error})
                 raise TrainingToolExecutionError(error["error"], records) from exc
         if final_plan is not None:
             return final_plan, submitted, records
     raise RuntimeError("training agent exceeded the maximum tool-calling turns")
+
+
+def run_training_decision(
+    request: TrainingAgentRequest,
+    *,
+    discovery_provider: Callable[[str, dict[str, Any]], Any] | None = None,
+) -> tuple[TrainingPlan, list[ToolCallRecord], dict[str, Any]]:
+    """Run the candidate decision policy without creating an experiment or GPU job."""
+    if not request.use_llm_planner:
+        plan, records = build_training_plan(request)
+        return plan, records, {"invocations": []}
+    invocations: list[dict[str, Any]] = []
+
+    def no_submission(_request: SubmitTrainingRequest) -> TrainingJob:
+        raise RuntimeError("decision-only execution cannot submit a training job")
+
+    plan, _job, records = _run_native_training_tools(
+        request,
+        no_submission,
+        None,
+        discovery_provider=discovery_provider,
+        context_sink=invocations.append,
+    )
+    return plan, records, {
+        "builder_version": current_agent_version().context_builder_version,
+        "invocations": invocations,
+    }
 
 
 def _review_training_result_with_tools(
@@ -1474,9 +2193,10 @@ def _review_training_result_with_tools(
         SystemMessage(content=(
             "/no_think\nYou are a YOLO training result reviewer. First call inspect_training_result. "
             "Then call finalize_training_analysis. Base every claim on returned metrics and gate evidence. "
-            "Never recommend production promotion unless locked-holdout evidence exists and the experiment gate kept it."
+            "Never recommend production promotion unless locked-holdout evidence exists and the experiment gate kept it. "
+            "The headline, every strength, every risk, and every next action must be written in Chinese."
         )),
-        HumanMessage(content=f"Review training job {job.job_id}."),
+        HumanMessage(content=f"请复盘训练任务 {job.job_id}，所有结论使用中文。"),
     ]
     records: list[ToolCallRecord] = []
     inspected = False
@@ -1554,9 +2274,9 @@ def _review_training_result_with_tools(
             value.update(validated.model_dump(mode="json"))
 
         proposal, invocation = llm.invoke_json(
-            "/no_think\nYou review one completed YOLO experiment. Return only the required JSON review object. Ground every claim in verified evidence and never approve a rejected experiment.",
+            "/no_think\nYou review one completed YOLO experiment. Return only the required JSON review object. Ground every claim in verified evidence and never approve a rejected experiment. Write headline, strengths, risks, and next_actions entirely in Chinese.",
             f"Verified evidence: {json.dumps(inspection, ensure_ascii=False)}",
-            retry_prompt="Return only a valid concise review object matching the schema; do not invent metrics.",
+            retry_prompt="Return only a valid concise review object matching the schema; do not invent metrics. All user-facing text must be Chinese.",
             max_attempts=3,
             validator=validate_json_review,
             response_schema=review_schema,
@@ -1656,9 +2376,9 @@ def _review_training_result_with_tools(
                     value.update(validated.model_dump(mode="json"))
 
                 proposal, invocation = invoke_json(
-                    "/no_think\nYou review one completed YOLO experiment. Return only the required JSON review object. Ground every claim in the supplied evidence and never approve a rejected experiment.",
+                    "/no_think\nYou review one completed YOLO experiment. Return only the required JSON review object. Ground every claim in the supplied evidence and never approve a rejected experiment. Write headline, strengths, risks, and next_actions entirely in Chinese.",
                     f"Verified evidence: {json.dumps(evidence, ensure_ascii=False)}",
-                    retry_prompt="Return only a valid review object matching the schema. Keep every list item concise and do not invent metrics.",
+                    retry_prompt="Return only a valid review object matching the schema. Keep every list item concise, use Chinese for all user-facing text, and do not invent metrics.",
                     max_attempts=3,
                     validator=validate_review,
                     response_schema=review_schema,
@@ -1717,16 +2437,17 @@ def _review_training_result_with_tools(
             elif name == "finalize_training_analysis":
                 if not inspected:
                     raise RuntimeError("inspect_training_result must be called first")
+                review = _LLMTrainingReview.model_validate(args)
                 analysis = TrainingResultAnalysis(
                     job_id=job.job_id,
                     status=job.status,
-                    headline=str(args.get("headline", "Training result reviewed.")),
+                    headline=review.headline,
                     normalized_metrics=normalized,
-                    strengths=[str(v) for v in args.get("strengths", [])],
-                    risks=[str(v) for v in args.get("risks", [])],
-                    next_actions=[str(v) for v in args.get("next_actions", [])],
+                    strengths=review.strengths,
+                    risks=review.risks,
+                    next_actions=review.next_actions,
                     ready_for_review=(
-                        bool(args.get("ready_for_review"))
+                        review.ready_for_review
                         and job.status == "succeeded"
                         and (
                             experiment is None
@@ -1783,24 +2504,18 @@ def _finalize_experiment_analysis(
     primary = experiment.budget.primary_metric
     value = experiment.metrics.get(primary)
     delta = experiment.metric_deltas.get(primary)
-    baseline_id = experiment.baseline_experiment_id or "none"
+    baseline_id = experiment.baseline_experiment_id or "无历史基线"
     separated = experiment.evaluation_protocol == "separated_v2"
-    evaluation_name = "development evaluation" if separated else "locked holdout"
+    evaluation_name = "开发验证集评估" if separated else "锁定独立验证集评估"
     evaluation_dataset_id = (
         experiment.development_dataset_id if separated else experiment.holdout_dataset_id
     )
     if value is not None and delta is not None:
-        evidence = (
-            f"{evaluation_name} {evaluation_dataset_id}: {primary}={value:.4f}, "
-            f"delta={delta:+.4f} vs {baseline_id}"
-        )
+        evidence = f"{evaluation_name} {evaluation_dataset_id}：{primary}={value:.4f}，相对基线 {baseline_id} 的变化为 {delta:+.4f}"
     elif value is not None:
-        evidence = (
-            f"{evaluation_name} {evaluation_dataset_id}: {primary}={value:.4f}; "
-            "this is the first comparable campaign baseline"
-        )
+        evidence = f"{evaluation_name} {evaluation_dataset_id}：{primary}={value:.4f}，这是本轮实验首个可比基线"
     else:
-        evidence = f"{evaluation_name} {evaluation_dataset_id} did not produce comparable {primary} evidence"
+        evidence = f"{evaluation_name} {evaluation_dataset_id} 未产生可比较的 {primary} 证据"
     strengths = list(analysis.strengths)
     risks = list(analysis.risks)
     actions = [
@@ -1809,28 +2524,27 @@ def _finalize_experiment_analysis(
     ]
     if experiment.decision == "keep" and experiment.improved:
         strengths.append(evidence)
-        headline = f"{evaluation_name.title()} passed; the candidate is eligible for the separate release gate."
-        actions.append("run the model release gate before any production transition")
+        headline = f"{evaluation_name} 已通过，候选模型可以进入独立发布门禁。"
+        actions.append("任何生产发布前必须执行模型发布门禁")
     elif experiment.decision == "keep" and experiment.improved is None and value is not None:
         strengths.append(evidence)
         headline = (
-            f"{evaluation_name.title()} established the first comparable baseline; "
-            "it is eligible for the separate release gate."
+            f"{evaluation_name} 已建立首个可比较基线，可以进入独立发布门禁。"
         )
         actions.extend([
-            "use this experiment as the baseline for the next bounded round",
-            "run the model release gate before any production transition",
+            "将本次实验作为下一轮受限实验的对照基线",
+            "任何生产发布前必须执行模型发布门禁",
         ])
     elif experiment.decision == "stop":
-        risks.extend([evidence, experiment.stop_reason or "experiment policy stopped the campaign"])
-        headline = f"{evaluation_name.title()} could not produce an eligible candidate."
-        actions.extend(["do not publish this candidate", "resolve the recorded stop reason before retrying"])
+        risks.extend([evidence, experiment.stop_reason or "实验策略已停止本轮优化"])
+        headline = f"{evaluation_name} 未能产生符合条件的候选模型。"
+        actions.extend(["不要发布当前候选模型", "解决已记录的停止原因后再重试"])
     else:
-        risks.extend([evidence, experiment.stop_reason or "experiment improvement gate rejected the candidate"])
-        headline = f"{evaluation_name.title()} rejected the experiment candidate."
+        risks.extend([evidence, experiment.stop_reason or "实验提升门禁未接受当前候选模型"])
+        headline = f"{evaluation_name} 未通过，当前实验候选模型已被拒绝。"
         actions.extend([
-            "do not publish this candidate",
-            "inspect holdout false negatives and use them to design the next bounded experiment",
+            "不要发布当前候选模型",
+            "检查独立验证集中的漏检样本，并据此设计下一轮受限实验",
         ])
     return TrainingResultAnalysis(
         job_id=analysis.job_id,
@@ -1863,6 +2577,8 @@ def run_training_agent(
         request=request,
         planning_task_id=existing.planning_task_id if existing else None,
         created_at=existing.created_at if existing else _now_iso(),
+        runtime_version=current_agent_version(),
+        decision_context={"builder_version": current_agent_version().context_builder_version, "invocations": []},
     )
     # Persist intent before the potentially slow LLM call. If the API process
     # exits during planning, operators retain an auditable incomplete run
@@ -1873,7 +2589,17 @@ def run_training_agent(
         submitted_job: TrainingJob | None = None
         if request.use_llm_planner:
             try:
-                plan, submitted_job, calls = _run_native_training_tools(request, submitter, on_event)
+                def capture_context(snapshot: dict[str, Any]) -> None:
+                    run.decision_context.setdefault("invocations", []).append(snapshot)
+                    run.updated_at = _now_iso()
+                    training_agent_run_store.upsert(run)
+
+                plan, submitted_job, calls = _run_native_training_tools(
+                    request,
+                    submitter,
+                    on_event,
+                    context_sink=capture_context,
+                )
             except TrainingToolExecutionError as exc:
                 run.tool_calls.extend(exc.records)
                 raise
@@ -1898,7 +2624,7 @@ def run_training_agent(
                 request,
                 dataset_for_experiment,
                 plan.hyper_params,
-                plan.planner_rationale or "Evaluate the selected training configuration against the locked holdout.",
+                plan.planner_rationale or "在锁定的独立验证集上评估当前训练配置。",
             )
             run.experiment_id = experiment.experiment_id
             job = submitted_job
@@ -1909,17 +2635,63 @@ def run_training_agent(
                 if dataset.source_type != "external_yolo" or not dataset.data_yaml_path:
                     exported = export_dataset(dataset.dataset_id)
                     run.tool_calls.append(_record("export_yolo_dataset", {"dataset_id": dataset.dataset_id}, f"exported train={exported.train_count}, val={exported.val_count}"))
+                initial_weights_path: str | None = None
+                parent_experiment_id: str | None = None
+                if request.baseline_experiment_id:
+                    parent = experiment_store.get(request.baseline_experiment_id)
+                    if parent is None or not parent.job_id:
+                        raise ValueError(
+                            "champion experiment is unavailable for next-round initialization: "
+                            f"{request.baseline_experiment_id}"
+                        )
+                    parent_job = training_job_store.get(parent.job_id)
+                    if (
+                        parent_job is None
+                        or parent_job.status != "succeeded"
+                        or not parent_job.weights_path
+                        or not Path(parent_job.weights_path).is_file()
+                    ):
+                        raise ValueError(
+                            "champion best.pt artifact is unavailable for next-round initialization: "
+                            f"{request.baseline_experiment_id}"
+                        )
+                    initial_weights_path = parent_job.weights_path
+                    parent_experiment_id = parent.experiment_id
+                    run.tool_calls.append(_record(
+                        "select_champion_checkpoint",
+                        {
+                            "parent_experiment_id": parent.experiment_id,
+                            "parent_job_id": parent_job.job_id,
+                        },
+                        "已选择当前冠军 best.pt 作为新一轮初始化权重",
+                        result={
+                            "weights_path": initial_weights_path,
+                            "baseline_metrics": parent.metrics,
+                            "initialization_mode": "champion_warm_start",
+                        },
+                    ))
                 job = submitter(SubmitTrainingRequest(
                     dataset_id=dataset.dataset_id,
                     task=request.task,
                     model_name=plan.model_name,
                     hyper_params=plan.hyper_params,
+                    initial_weights_path=initial_weights_path,
+                    parent_experiment_id=parent_experiment_id,
                     notes=f"training_agent_run={run.run_id}; objective={request.objective}",
                 ))
                 if not any(call.tool == "submit_yolo_training" for call in run.tool_calls):
                     run.tool_calls.append(_record("submit_yolo_training", {"dataset_id": dataset.dataset_id}, f"submitted job {job.job_id}"))
             run.job_id = job.job_id
             experiment.job_id = job.job_id
+            experiment.evidence = {
+                **experiment.evidence,
+                "initialization_mode": (
+                    "champion_warm_start" if job.initial_weights_path
+                    else "registered_base_weights"
+                ),
+                "parent_experiment_id": job.parent_experiment_id,
+                "initial_weights_path": job.initial_weights_path,
+            }
             experiment.status = "running" if job.status in {"pending", "running"} else ("succeeded" if job.status == "succeeded" else "failed")
             experiment_store.upsert(experiment)
             run.status = "submitted"
@@ -2029,7 +2801,11 @@ def advance_training_campaign(
     """Evaluate one terminal job on locked holdout and idempotently launch the next round."""
     lock_path = experiment_store.root() / f".campaign-{run_id}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(lock_path), timeout=10):
+    # Development evaluation can legitimately take several minutes on a real
+    # holdout. Duplicate/redelivered control tasks must wait for the first
+    # owner and then take the idempotent fast path, rather than failing after
+    # ten seconds and polluting task-reliability evidence.
+    with FileLock(str(lock_path), timeout=300):
         run = training_agent_run_store.get(run_id)
         if run is None:
             raise ValueError(f"training agent run not found: {run_id}")
@@ -2222,22 +2998,27 @@ def advance_training_campaign(
             next_request.evaluation_protocol = "separated_v2"
         next_request.constraints.max_epochs = min(next_request.constraints.max_epochs, remaining_epochs)
         next_round_index = experiment.round_index + 1
-        use_optimizer = experiment.budget.search_strategy == "optuna_tpe" or (
-            experiment.budget.search_strategy == "hybrid" and next_round_index % 2 == 0
-        )
+        # ``hybrid`` now means LLM hypothesis generation followed by the
+        # auditable multi-objective evidence controller.  Pure Optuna remains
+        # a separate reference arm for fair benchmarks.
+        use_optimizer = experiment.budget.search_strategy == "optuna_tpe"
         try:
             if use_optimizer:
                 from backend.app.services.experiments.optimization_controller import (
-                    suggest_campaign_candidate,
+                    suggest_optuna_campaign_candidate,
                 )
 
-                next_request.candidate_hyper_params = suggest_campaign_candidate(
+                next_request.candidate_hyper_params = suggest_optuna_campaign_candidate(
                     experiment,
                     next_request.constraints,
                     remaining_epochs=remaining_epochs,
                 )
                 next_request.use_llm_planner = False
                 next_request.planner_strategy = "optuna_tpe"
+            elif run.request.planner_strategy == "fixed":
+                next_request.candidate_hyper_params = run.plan.hyper_params.model_copy(deep=True)
+                next_request.use_llm_planner = False
+                next_request.planner_strategy = "fixed"
             else:
                 next_request.candidate_hyper_params = None
                 next_request.use_llm_planner = run.request.use_llm_planner
@@ -2260,6 +3041,11 @@ def advance_training_campaign(
             training_agent_run_store.upsert(run)
             experiment_store.upsert(experiment)
             return run
+        selected_strategy = (
+            "optuna_tpe" if use_optimizer
+            else "fixed" if next_request.planner_strategy == "fixed"
+            else "llm+evidence_controller"
+        )
         run.tool_calls.append(_record(
             "select_next_experiment_strategy",
             {
@@ -2267,9 +3053,9 @@ def advance_training_campaign(
                 "round_index": next_round_index,
                 "search_strategy": experiment.budget.search_strategy,
             },
-            f"selected {'optuna_tpe' if use_optimizer else 'llm_guided'} for round {next_round_index}",
+            f"selected {selected_strategy} for round {next_round_index}",
             result={
-                "strategy": "optuna_tpe" if use_optimizer else "llm_guided",
+                "strategy": selected_strategy,
                 "candidate": (
                     next_request.candidate_hyper_params.model_dump(mode="json")
                     if next_request.candidate_hyper_params else None
@@ -2556,9 +3342,9 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                 run.analysis = analyze_training_job(job)
                 run.analysis.status = "evaluating"
                 run.analysis.headline = (
-                    "Training succeeded; development evaluation is pending."
+                    "训练已成功，正在等待开发验证集评估。"
                     if experiment.evaluation_protocol == "separated_v2"
-                    else "Training succeeded; locked holdout evaluation is pending."
+                    else "训练已成功，正在等待锁定的独立验证集评估。"
                 )
                 run.updated_at = _now_iso()
                 training_agent_run_store.upsert(run)

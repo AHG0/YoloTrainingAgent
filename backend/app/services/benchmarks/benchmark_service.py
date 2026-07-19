@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from pathlib import Path
 from statistics import mean, pstdev, stdev
@@ -24,13 +25,14 @@ from backend.app.services.datasets.leakage import check_dataset_leakage
 from backend.app.services.model_eval.eval_runner import evaluate_weights_on_holdout
 from backend.app.stores import (
     benchmark_store,
+    campaign_state_store,
     dataset_version_store,
     experiment_store,
     training_agent_run_store,
     training_job_store,
 )
 
-TERMINAL_TRIAL_STATUSES = {"succeeded", "failed", "pruned"}
+TERMINAL_TRIAL_STATUSES = {"succeeded", "failed", "pruned", "budget_exhausted"}
 
 # Two-sided 95% Student-t critical values. Benchmark arms are intentionally
 # small, so a normal approximation would overstate confidence.
@@ -77,6 +79,29 @@ def _benchmark_lock(benchmark_id: str) -> FileLock:
     root = benchmark_store.root()
     root.mkdir(parents=True, exist_ok=True)
     return FileLock(str(root / f".{benchmark_id}.release.lock"), timeout=10)
+
+
+def _arm_id(strategy: str, seed: int) -> str:
+    return f"{strategy}:{seed}"
+
+
+def _arm_gpu_hour_budget(request: BenchmarkRequest) -> float:
+    if request.max_gpu_hours_per_strategy_seed is not None:
+        return request.max_gpu_hours_per_strategy_seed
+    arm_count = max(1, len(request.strategies) * len(request.seeds))
+    return request.max_gpu_hours / arm_count
+
+
+def _decision_space_manifest() -> dict[str, object]:
+    space = load_training_decision_space()
+    payload = space.model_dump(mode="json")
+    return {
+        "version": space.version,
+        "sha256": hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "parameters": sorted(space.parameters),
+    }
 
 
 def _release_metrics(result: object) -> dict[str, float]:
@@ -140,15 +165,35 @@ def create_benchmark(request: BenchmarkRequest) -> BenchmarkRun:
             ),
             dataset_ids=[request.dataset_id],
         )
+    arm_gpu_budget = _arm_gpu_hour_budget(request)
     trials = [
-        BenchmarkTrial(strategy=strategy, seed=seed)
+        BenchmarkTrial(
+            strategy=strategy,
+            seed=seed,
+            arm_id=_arm_id(strategy, seed),
+            epoch_budget=request.rounds_per_strategy * request.epochs_per_trial,
+            gpu_hour_budget=arm_gpu_budget,
+        )
         for seed in request.seeds
         for strategy in request.strategies
     ]
+    manifest = _decision_space_manifest()
     run = BenchmarkRun(request=request, trials=trials, summary={
-        "design": "paired seeds, identical datasets and per-trial epoch cap",
+        "design": "paired seeds, round-robin strategy rounds, identical search space and per-arm budgets",
         "leakage_report_ids": list(dict.fromkeys(item.report_id for item in leakage_reports)),
         "release_holdout_used_for_tuning": False,
+        "fairness_contract": {
+            "rounds_per_strategy_seed": request.rounds_per_strategy,
+            "epochs_per_round": request.epochs_per_trial,
+            "epoch_policy": "maximum; each run may stop early after its configured patience",
+            "epochs_per_strategy_seed": request.rounds_per_strategy * request.epochs_per_trial,
+            "gpu_hours_per_strategy_seed": arm_gpu_budget,
+            "continuation_policy": "rounds 2+ warm-start from the current champion best.pt",
+            "champion_gate_minimum_improvement": request.minimum_round_improvement,
+            "strategy_order_rotates_by_round": True,
+            "decision_space": manifest,
+            "history_cutoff_at": "benchmark.created_at",
+        },
     })
     return benchmark_store.upsert(run)
 
@@ -166,9 +211,17 @@ def _default_fixed(request: BenchmarkRequest, seed: int) -> TrainingHyperParams:
         imgsz=320,
         batch=min(8, request.max_batch),
         lr0=0.01,
-        patience=min(10, request.epochs_per_trial),
+        patience=min(20, request.epochs_per_trial),
         device="auto",
         seed=seed,
+        extra={
+            "optimizer": "SGD",
+            "weight_decay": 0.0005,
+            "warmup_epochs": min(3.0, float(request.epochs_per_trial)),
+            "mosaic": 1.0,
+            "mixup": 0.0,
+            "close_mosaic": 10,
+        },
     )
 
 
@@ -228,7 +281,11 @@ def _optuna_candidate(benchmark: BenchmarkRun, seed: int) -> TrainingHyperParams
         imgsz=trial.suggest_categorical("imgsz", [320, 480, 640]),
         batch=trial.suggest_categorical("batch", batch_values),
         lr0=trial.suggest_float("lr0", 0.0001, 0.02, log=True),
-        patience=trial.suggest_int("patience", 1, request.epochs_per_trial),
+        patience=trial.suggest_int(
+            "patience",
+            min(20, request.epochs_per_trial),
+            request.epochs_per_trial,
+        ),
         device="auto",
         seed=seed,
     )
@@ -251,32 +308,83 @@ def _refresh_trials(benchmark: BenchmarkRun) -> None:
         run = training_agent_run_store.get(trial.run_id)
         if run is None:
             continue
-        trial.experiment_id = run.experiment_id
-        trial.job_id = run.job_id
-        if run.plan is not None:
-            trial.hyper_params = run.plan.hyper_params
-        job = training_job_store.get(run.job_id) if run.job_id else None
-        if job is not None:
-            trial.elapsed_ms = job.elapsed_ms
-        experiment = experiment_store.get(run.experiment_id) if run.experiment_id else None
-        if run.status == "failed":
-            trial.status = "failed"
-            trial.error = run.error
-        elif experiment is not None and experiment.status == "succeeded":
-            metric = experiment.metrics.get(primary)
-            if metric is None or not math.isfinite(float(metric)):
-                trial.metric = None
-                trial.status = "failed"
-                trial.error = f"experiment completed without a finite {primary} metric"
-            else:
-                trial.metric = float(metric)
-                trial.status = "pruned" if experiment.evidence.get("pruned") else "succeeded"
+        campaign_id = run.request.campaign_id
+        experiments = sorted(
+            experiment_store.list(lambda item: item.campaign_id == campaign_id),
+            key=lambda item: item.round_index,
+        )
+        if not experiments and run.experiment_id:
+            legacy_experiment = experiment_store.get(run.experiment_id)
+            experiments = [legacy_experiment] if legacy_experiment is not None else []
+        runs = [
+            item for item in (
+                training_agent_run_store.get(experiment.run_id) for experiment in experiments
+            ) if item is not None
+        ]
+        jobs = [
+            item for item in (
+                training_job_store.get(experiment.job_id) if experiment.job_id else None
+                for experiment in experiments
+            ) if item is not None
+        ]
+        trial.run_ids = [item.run_id for item in runs]
+        trial.experiment_ids = [item.experiment_id for item in experiments]
+        trial.rounds_completed = sum(
+            item.status in {"succeeded", "failed", "rejected"} for item in experiments
+        )
+        jobs_by_id = {item.job_id: item for item in jobs}
+        trial.epochs_consumed = sum(
+            (
+                min(
+                    item.hyper_params.epochs,
+                    int(jobs_by_id[item.job_id].progress.get("epoch") or 0),
+                )
+                if item.job_id in jobs_by_id
+                and jobs_by_id[item.job_id].status in {"succeeded", "failed", "cancelled"}
+                and int(jobs_by_id[item.job_id].progress.get("epoch") or 0) > 0
+                else item.hyper_params.epochs
+            )
+            for item in experiments
+            if item.status in {"running", "evaluating", "succeeded", "failed", "rejected"}
+        )
+        trial.elapsed_ms = sum(item.elapsed_ms for item in jobs)
+        observed = [
+            (float(item.metrics[primary]), item)
+            for item in experiments
+            if item.status == "succeeded"
+            and item.metrics.get(primary) is not None
+            and math.isfinite(float(item.metrics[primary]))
+        ]
+        if observed:
+            best_metric, best_experiment = max(observed, key=lambda row: row[0])
+            trial.metric = best_metric
+            trial.best_experiment_id = best_experiment.experiment_id
+            trial.experiment_id = best_experiment.experiment_id
+            trial.job_id = best_experiment.job_id
+            trial.hyper_params = best_experiment.hyper_params
+        campaign = campaign_state_store.get(campaign_id)
+        campaign_terminal = bool(
+            (campaign and campaign.status in {"completed", "stopped", "failed"})
+            or (campaign is None and run.status in {"completed", "failed"})
+        )
+        if campaign_terminal:
+            if observed:
+                trial.status = "succeeded"
                 trial.error = None
-        elif run.status == "completed" and experiment is not None:
+            else:
+                trial.status = "failed"
+                failed_run = next((item for item in reversed(runs) if item.status == "failed"), None)
+                trial.error = (
+                    (failed_run.error if failed_run else None)
+                    or (campaign.stop_reason if campaign else None)
+                    or f"campaign completed without a finite {primary} metric"
+                )
+        elif any(item.status == "failed" for item in runs) and not observed:
+            failed_run = next(item for item in reversed(runs) if item.status == "failed")
             trial.status = "failed"
-            trial.error = experiment.stop_reason or "experiment completed without a comparable metric"
+            trial.error = failed_run.error
         else:
-            trial.status = "running" if run.job_id else "submitted"
+            trial.status = "running" if any(item.job_id for item in runs) else "submitted"
 
 
 def _summary(benchmark: BenchmarkRun) -> dict:
@@ -531,6 +639,8 @@ def advance_benchmark(
             candidate = _default_fixed(benchmark.request, trial.seed)
         elif trial.strategy == "optuna_tpe":
             candidate = _optuna_candidate(benchmark, trial.seed)
+        per_round_epochs = benchmark.request.epochs_per_trial
+        total_epochs = benchmark.request.rounds_per_strategy * per_round_epochs
         request = TrainingAgentRequest(
             task=benchmark.request.task,  # type: ignore[arg-type]
             campaign_id=f"{benchmark.benchmark_id}_{trial.strategy}_{trial.seed}",
@@ -542,7 +652,7 @@ def advance_benchmark(
             mode="execute",
             use_llm_planner=use_llm,
             constraints=TrainingAgentConstraints(
-                max_epochs=benchmark.request.epochs_per_trial,
+                max_epochs=per_round_epochs,
                 max_batch=benchmark.request.max_batch,
                 device="auto",
                 seed=trial.seed,
@@ -556,10 +666,16 @@ def advance_benchmark(
             planner_strategy=trial.strategy,
             candidate_hyper_params=candidate,
             experiment_budget=ExperimentBudget(
-                max_rounds=1,
-                max_total_epochs=benchmark.request.epochs_per_trial,
-                max_gpu_hours=max(0.001, benchmark.request.max_gpu_hours - used_gpu_hours),
+                max_rounds=benchmark.request.rounds_per_strategy,
+                max_total_epochs=total_epochs,
+                max_gpu_hours=max(
+                    0.001,
+                    min(trial.gpu_hour_budget, benchmark.request.max_gpu_hours - used_gpu_hours),
+                ),
                 primary_metric=benchmark.request.primary_metric,
+                max_failed_rounds=0,
+                no_improvement_patience=benchmark.request.rounds_per_strategy,
+                min_improvement=benchmark.request.minimum_round_improvement,
                 search_strategy="optuna_tpe" if trial.strategy == "optuna_tpe" else "llm_guided",
             ),
         )

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ComponentType } from "react";
+import { useEffect, useRef, type ComponentType } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
   FlaskConical,
@@ -11,8 +12,8 @@ import {
 } from "lucide-react";
 
 import { systemApi } from "../api/system";
+import { queryKeys } from "../lib/queryClient";
 import { NAVIGATION_GROUPS, type PageKey } from "../navigation";
-import type { SystemStatus } from "../types/system";
 
 type NavItem = {
   icon: ComponentType<LucideProps>;
@@ -44,11 +45,15 @@ export function Sidebar({
   onNavigate,
   pendingReviews = 0,
 }: Props) {
-  const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
-  const [statusUnavailable, setStatusUnavailable] = useState(false);
-  const requestInFlight = useRef(false);
   const sidebarRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const systemStatusQuery = useQuery({
+    queryKey: queryKeys.systemStatus,
+    queryFn: () => systemApi.status(false),
+    refetchInterval: 30_000,
+  });
+  const systemStatus = systemStatusQuery.data ?? null;
+  const statusUnavailable = systemStatusQuery.isError;
 
   useEffect(() => {
     if (!open) return;
@@ -88,38 +93,6 @@ export function Sidebar({
       sidebar.removeEventListener("keydown", keepFocusInside);
     };
   }, [open]);
-
-  useEffect(() => {
-    let active = true;
-
-    const check = async () => {
-      if (requestInFlight.current || document.visibilityState === "hidden") return;
-      requestInFlight.current = true;
-      try {
-        const value = await systemApi.status(false);
-        if (active) {
-          setSystemStatus(value);
-          setStatusUnavailable(false);
-        }
-      } catch {
-        if (active) setStatusUnavailable(true);
-      } finally {
-        requestInFlight.current = false;
-      }
-    };
-
-    void check();
-    const timer = window.setInterval(() => void check(), 30_000);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") void check();
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, []);
 
   const serviceState = statusUnavailable
     ? "unavailable"

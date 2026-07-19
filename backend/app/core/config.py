@@ -50,7 +50,9 @@ class Settings(BaseSettings):
     )
     storage_backend: str = "json"
     database_url: str = "mysql+pymysql://root@127.0.0.1:3306/yolo_training_agent?charset=utf8mb4"
-    database_auto_create_schema: bool | None = None
+    # Database schemas are versioned by Alembic. Runtime create_all can race a
+    # pending migration and leave physical tables ahead of alembic_version.
+    database_auto_create_schema: bool = False
     api_auth_enabled: bool = False
     api_viewer_key: str = ""
     api_operator_key: str = ""

@@ -37,6 +37,8 @@ class SubmitTrainingRequest:
     task: str | None = None
     model_name: str | None = None
     hyper_params: TrainingHyperParams | None = None
+    initial_weights_path: str | None = None
+    parent_experiment_id: str | None = None
     notes: str = ""
 
 
@@ -57,6 +59,14 @@ def _job_run_dir(job: TrainingJob) -> Path:
     return PROJECT_ROOT / "data" / "agent_shared" / "training_jobs" / "runs" / job.job_id
 
 
+def _job_id(job: TrainingJob | str) -> str:
+    return job.job_id if isinstance(job, TrainingJob) else job
+
+
+def _job_log_path(job: TrainingJob | str) -> Path:
+    return PROJECT_ROOT / "data" / "agent_shared" / "training_jobs" / "logs" / f"{_job_id(job)}.log"
+
+
 def _job_weights_path(job: TrainingJob) -> Path:
     return PROJECT_ROOT / "data" / "agent_shared" / "training_jobs" / "weights" / f"{job.job_id}.pt"
 
@@ -75,12 +85,12 @@ def _managed_training_path(raw: str | Path) -> Path | None:
 
 
 def _append_reconcile_log(job: TrainingJob, message: str) -> None:
-    if not job.log_path:
-        return
     try:
-        log_path = _managed_training_path(job.log_path)
+        log_path = _managed_training_path(job.log_path or _job_log_path(job))
         if log_path is None:
             return
+        if not job.log_path:
+            job.log_path = str(log_path)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as f:
             f.write(f"[{now_iso()}] {message}\n")
@@ -98,6 +108,25 @@ def dispatch_training_task(job_id: str, *, task_id: str) -> Any:
     Imported lazily to keep unit tests and local tooling from requiring Celery
     worker bootstrapping at module import time.
     """
+    from types import SimpleNamespace
+
+    from backend.app.services.distributed import (
+        distributed_execution_enabled,
+        enqueue_distributed_task,
+    )
+
+    if distributed_execution_enabled():
+        durable_task_id, _ = enqueue_distributed_task(
+            aggregate_type="training_job",
+            aggregate_id=job_id,
+            operation="train_yolo",
+            task_name="gdsagent.train_yolo_task",
+            queue=settings.trainer_task_queue,
+            args=[job_id],
+            task_id=task_id,
+        )
+        return SimpleNamespace(id=durable_task_id)
+
     from backend.app.tasks.training_tasks import train_yolo_task
 
     return train_yolo_task.apply_async(
@@ -258,6 +287,7 @@ def _reconcile_terminal_celery_state(job: TrainingJob) -> TrainingJob:
             payload = None
         if isinstance(payload, dict) and payload.get("status") == "succeeded":
             job.status = "succeeded"
+            job.log_path = payload.get("log_path") or job.log_path or str(_job_log_path(job))
             job.artifact_uri = payload.get("artifact_uri") or job.artifact_uri
             job.weights_path = payload.get("weights_path") or job.weights_path
             job.metrics_path = payload.get("metrics_path") or job.metrics_path
@@ -413,6 +443,14 @@ def submit_job(
             "base_weights is not in the approved YOLO allowlist: "
             f"{hyper_params.base_weights}"
         )
+    initial_weights_path: str | None = None
+    if req.initial_weights_path:
+        managed_initial = _managed_training_path(req.initial_weights_path)
+        if managed_initial is None:
+            raise ValueError("initial_weights_path must be a managed training artifact")
+        if not managed_initial.is_file() or managed_initial.suffix.lower() != ".pt":
+            raise ValueError(f"initial weights artifact is unavailable: {managed_initial}")
+        initial_weights_path = str(managed_initial)
     if req.task is not None and req.task != dv.task:
         raise ValueError(
             f"training task must match dataset task: request={req.task}, dataset={dv.task}"
@@ -429,7 +467,13 @@ def submit_job(
         task=task,
         model_name=model_name,
         hyper_params=hyper_params,
+        initial_weights_path=initial_weights_path,
+        parent_experiment_id=req.parent_experiment_id,
         notes=req.notes,
+        # The log location is a deterministic property of the job, not a
+        # training result. Persist it before publishing to Celery so API
+        # snapshots and recovery paths never lose the log identity.
+        log_path=str(_job_log_path(job_id)),
         progress={"stage": "pending", "epoch": 0, "epochs": hyper_params.epochs},
     )
     _persist(job)
@@ -477,6 +521,66 @@ def submit_job(
         _persist(job)
         raise RuntimeError(f"failed to enqueue training task: {exc}") from exc
 
+    return job
+
+
+def cancel_job(job_id: str, *, reason: str = "cancelled by operator") -> TrainingJob:
+    job = training_job_store.get(job_id)
+    if job is None:
+        raise ValueError(f"training_job not found: {job_id}")
+    if job.status in {"succeeded", "failed"}:
+        return job
+    if job.celery_task_id:
+        try:
+            from backend.app.tasks.celery_app import celery_app
+
+            celery_app.control.revoke(job.celery_task_id, terminate=True, signal="SIGTERM")
+        except Exception:
+            pass
+    from backend.app.services.distributed import cancel_distributed_execution
+
+    cancel_distributed_execution(
+        aggregate_type="training_job",
+        aggregate_id=job_id,
+        operation="train_yolo",
+        reason=reason,
+    )
+    job.status = "cancelled"
+    job.error = reason
+    job.error_message = reason
+    job.finished_at = now_iso()
+    job.progress = {**job.progress, "stage": "cancelled"}
+    _persist(job)
+
+    # Cancellation is terminal for the owning Agent round as well as the GPU
+    # job. Persist that fact synchronously so a stopped worker is not required
+    # to reconcile the Run/Campaign and benchmark reset/operations do not see
+    # a permanently submitted ghost run.
+    from backend.app.services.experiments.experiment_service import sync_campaign_state
+    from backend.app.stores import experiment_store, training_agent_run_store
+
+    run = next(
+        iter(training_agent_run_store.list(lambda item: item.job_id == job_id)),
+        None,
+    )
+    if run is not None and run.status not in {"completed", "failed"}:
+        run.status = "failed"
+        run.error = f"Training cancelled: {reason}"
+        run.updated_at = now_iso()
+        training_agent_run_store.upsert(run)
+        experiment = experiment_store.get(run.experiment_id) if run.experiment_id else None
+        if experiment is not None and experiment.status not in {"succeeded", "failed", "rejected"}:
+            experiment.status = "failed"
+            experiment.decision = "stop"
+            experiment.stop_reason = reason
+            experiment.evidence = {
+                **experiment.evidence,
+                "cancelled": True,
+                "cancellation_reason": reason,
+            }
+            experiment.updated_at = now_iso()
+            experiment_store.upsert(experiment)
+            sync_campaign_state(experiment.campaign_id)
     return job
 
 
@@ -614,9 +718,17 @@ def promote_job(
 
 def tail_log(job_id: str, max_lines: int = 200) -> list[str]:
     job = training_job_store.get(job_id)
-    if job is None or not job.log_path:
+    if job is None:
         return []
     job = reconcile_job(job)
+    # Jobs created by older releases can have a null log_path even though the
+    # worker wrote the deterministic log file. Repair that record on read.
+    if not job.log_path:
+        fallback = _job_log_path(job)
+        if not fallback.is_file():
+            return []
+        job.log_path = str(fallback)
+        training_job_store.upsert(job)
     p = _managed_training_path(job.log_path)
     if p is None or not p.exists():
         return []

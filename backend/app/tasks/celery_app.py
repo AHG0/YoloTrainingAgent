@@ -20,6 +20,9 @@ celery_app.conf.update(
         "gdsagent.run_training_agent_task": {"queue": settings.agent_control_task_queue},
         "gdsagent.advance_training_campaign_task": {"queue": settings.agent_control_task_queue},
         "gdsagent.evaluate_benchmark_release_task": {"queue": settings.evaluation_task_queue},
+        "gdsagent.dispatch_outbox_task": {"queue": settings.agent_control_task_queue},
+        "gdsagent.recover_orphaned_executions_task": {"queue": settings.agent_control_task_queue},
+        "gdsagent.advance_benchmark_task": {"queue": settings.agent_control_task_queue},
     },
     task_track_started=True,
     task_acks_late=True,
@@ -42,6 +45,16 @@ celery_app.conf.update(
     result_backend_max_sleep_between_retries_ms=5000,
     result_expires=7 * 24 * 60 * 60,
     timezone="UTC",
+    beat_schedule={
+        "dispatch-persistent-outbox": {
+            "task": "gdsagent.dispatch_outbox_task",
+            "schedule": 2.0,
+        },
+        "recover-orphaned-executions": {
+            "task": "gdsagent.recover_orphaned_executions_task",
+            "schedule": 30.0,
+        },
+    },
 )
 
 

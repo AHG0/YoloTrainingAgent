@@ -6,6 +6,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Query
 from starlette.responses import StreamingResponse
 
+from backend.app.core.config import settings
 from backend.app.core.time import now_iso
 from backend.app.models.benchmark import BenchmarkRequest, BenchmarkRun
 from backend.app.models.experiment import CampaignState, ExperimentRecord
@@ -16,7 +17,7 @@ from backend.app.services.agents.training_agent import (
     retry_training_evaluation,
 )
 from backend.app.services.agents.training_decision_space import load_training_decision_space
-from backend.app.services.benchmarks import advance_benchmark, create_benchmark
+from backend.app.services.benchmarks import create_benchmark
 from backend.app.services.benchmarks.benchmark_service import (
     fail_release_evaluation,
     queue_release_evaluation,
@@ -62,7 +63,30 @@ def get_training_benchmark(benchmark_id: str) -> BenchmarkRun:
 @router.post("/benchmarks/{benchmark_id}/advance", response_model=BenchmarkRun)
 def advance_training_benchmark(benchmark_id: str) -> BenchmarkRun:
     try:
-        return advance_benchmark(benchmark_id)
+        benchmark = benchmark_store.get(benchmark_id)
+        if benchmark is None:
+            raise ValueError(f"benchmark not found: {benchmark_id}")
+        active = [
+            item for item in benchmark.trials if item.status in {"submitted", "running"}
+        ]
+        pending = [item for item in benchmark.trials if item.status == "pending"]
+        if active or not pending:
+            return benchmark
+        from backend.app.services.distributed import enqueue_distributed_task
+
+        trial = pending[0]
+        task_id, _ = enqueue_distributed_task(
+            aggregate_type="benchmark_run",
+            aggregate_id=benchmark_id,
+            operation=f"advance_{trial.trial_id}",
+            task_name="gdsagent.advance_benchmark_task",
+            queue=settings.agent_control_task_queue,
+            args=[benchmark_id],
+        )
+        benchmark.status = "running"
+        benchmark.summary = {**benchmark.summary, "advance_task_id": task_id}
+        benchmark.updated_at = now_iso()
+        return benchmark_store.upsert(benchmark)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -178,10 +202,15 @@ def _run_event_generator(run_id: str, *, initial_cursor: int = 0, announce: bool
 
 
 def _enqueue_training_agent_run(payload: TrainingAgentRequest) -> TrainingAgentRun:
+    from backend.app.services.distributed import (
+        distributed_execution_enabled,
+        enqueue_distributed_task,
+        stable_task_id,
+    )
     from backend.app.tasks.training_tasks import run_training_agent_task
 
     run_id = f"train_agent_{uuid.uuid4().hex[:12]}"
-    task_id = f"training-agent-plan-{uuid.uuid4().hex}"
+    task_id = stable_task_id("plan", run_id)
     run = TrainingAgentRun(
         run_id=run_id,
         status="planning",
@@ -190,10 +219,21 @@ def _enqueue_training_agent_run(payload: TrainingAgentRequest) -> TrainingAgentR
     )
     training_agent_run_store.upsert(run)
     try:
-        run_training_agent_task.apply_async(
-            args=[run_id, payload.model_dump(mode="json")],
-            task_id=task_id,
-        )
+        if distributed_execution_enabled():
+            enqueue_distributed_task(
+                aggregate_type="training_agent_run",
+                aggregate_id=run_id,
+                operation="plan",
+                task_name="gdsagent.run_training_agent_task",
+                queue=settings.agent_control_task_queue,
+                args=[run_id, payload.model_dump(mode="json")],
+                task_id=task_id,
+            )
+        else:
+            run_training_agent_task.apply_async(
+                args=[run_id, payload.model_dump(mode="json")],
+                task_id=task_id,
+            )
     except Exception as exc:
         run.status = "failed"
         run.error = f"failed to enqueue persistent Agent planning: {exc.__class__.__name__}: {exc}"

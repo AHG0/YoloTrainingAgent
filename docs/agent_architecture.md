@@ -28,7 +28,7 @@ React / Vite :5173
         |
         | HTTP + SSE
         v
-FastAPI :8000
+FastAPI :7000
         |
         +--> Ollama :11434            LLM Tool Calling
         |
@@ -72,6 +72,7 @@ FastAPI :8000
 | -------------- | -------------------------------------------------------- | ------------------------------------- |
 | API            | `backend/app/api/routes/`                                | 请求校验、SSE、查询与恢复入口                      |
 | Training Agent | `backend/app/services/agents/training_agent.py`          | Tool Calling、计划、结果审查、多轮 Campaign 推进   |
+| Agent Harness  | `backend/app/services/harness/`                           | LangGraph 回放状态图、版本快照、Cassette、调用来源归因与硬门禁 |
 | 决策策略           | `backend/app/services/agents/training_decision_space.py` | 读取决策空间、生成有效边界并校验完整参数                  |
 | 实验服务           | `backend/app/services/experiments/`                      | 预算、基线、指标差异、keep/reject/stop           |
 | Trainer        | `backend/app/services/trainer/`                          | 数据导出解析、CUDA 训练、Epoch 进度、checkpoint 恢复 |
@@ -80,12 +81,14 @@ FastAPI :8000
 | Stores         | `backend/app/stores/`、`backend/app/db/`                   | MySQL/SQLAlchemy 核心事实、归一化 Tool Call 与不可变审计事件；JSON 仅作辅助与迁移兼容 |
 
 
-当前 Celery `trainer` 队列注册四个核心任务：
+当前任务按职责拆分到控制与 GPU 队列：
 
 - `gdsagent.train_yolo_task`
 - `gdsagent.run_training_agent_task`
 - `gdsagent.advance_training_campaign_task`
 - `gdsagent.evaluate_benchmark_release_task`
+
+规划与 Campaign 推进使用 `agent.control`；训练使用 `trainer.gpu`；发布评估使用 `evaluation.gpu`。Harness 第一阶段回放在 API 中执行纯内存规则检查，不调用 LLM、不占用 GPU，也不产生训练副作用。
 
 运行中心不会在 FastAPI 守护线程中执行 Agent。API 先持久化 `planning` Run 并提交 Celery；worker 执行 LLM/Tool Calling，Redis 以按 Run 分区的追加事件列表承载 SSE，MySQL 保存最终事实。客户端断开只会停止订阅，不会取消规划。
 
@@ -155,6 +158,7 @@ LLM 不是任意生成 shell 命令，而是在服务端声明的空间内产生
 | 数据集导出            | `data/agent_shared/dataset_exports/`                                      |
 | Holdout 导出       | `data/agent_shared/holdout_exports/`                                      |
 | 模型版本与评估          | `data/agent_shared/model_versions/`、`eval_metrics/`、`model_eval_reports/` |
+| Harness 案例与执行证据 | MySQL `agent_harness_cases`、`agent_harness_executions`；JSON 开发回退位于 `data/agent_shared/agent_harness/` |
 
 
 当前 JSON 文件存储适合单机开发、审计和作品展示，不等同于多副本生产数据库。若部署多个 API/worker 实例，应迁移到事务数据库和对象存储。

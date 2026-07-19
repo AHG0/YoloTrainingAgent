@@ -87,6 +87,8 @@ class TrainingJob(BaseModel):
     task: str = "person_detect"
     model_name: str = "yolov8n_custom"
     hyper_params: TrainingHyperParams = Field(default_factory=TrainingHyperParams)
+    initial_weights_path: str | None = None
+    parent_experiment_id: str | None = None
     status: Literal["pending", "running", "succeeded", "failed", "cancelled"] = "pending"
     celery_task_id: str | None = None
     execution_backend: Literal["celery", "local_thread"] | None = None

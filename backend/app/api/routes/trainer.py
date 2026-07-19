@@ -13,6 +13,7 @@ from backend.app.models.model_eval import ModelVersion
 from backend.app.models.training import TrainingHyperParams, TrainingJob
 from backend.app.services.trainer import (
     SubmitTrainingRequest,
+    cancel_job,
     promote_job,
     resume_job,
     submit_job,
@@ -61,6 +62,7 @@ class TrainerJobResponse(BaseModel):
     progress: dict[str, Any] = Field(default_factory=dict)
     effective_train_args: dict[str, Any] = Field(default_factory=dict)
     log_tail: list[str] = Field(default_factory=list)
+    log_path: str | None = None
     artifact_uri: str | None = None
     error_message: str | None = None
     celery_task_id: str | None = None
@@ -87,6 +89,7 @@ class TrainerJobResponse(BaseModel):
             progress=job.progress,
             effective_train_args=job.effective_train_args,
             log_tail=tail_log(job.job_id, max_lines=log_lines),
+            log_path=job.log_path,
             artifact_uri=job.artifact_uri,
             error_message=job.error_message or job.error,
             celery_task_id=job.celery_task_id,
@@ -229,6 +232,14 @@ def resume(job_id: str) -> TrainerJobResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=TrainerJobResponse)
+def cancel(job_id: str) -> TrainerJobResponse:
+    try:
+        return TrainerJobResponse.from_job(cancel_job(job_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/jobs/{job_id}/log")

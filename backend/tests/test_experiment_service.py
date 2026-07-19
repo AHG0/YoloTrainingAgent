@@ -297,7 +297,8 @@ def test_structured_memory_aggregates_parameter_effects_and_failure_reasons(stor
     assert effects["epochs"].trials == 2
     assert effects["epochs"].comparable_trials == 1
     assert effects["batch"].confounded_trials == 1
-    assert effects["batch"].average_metric_delta == pytest.approx(-0.03)
+    assert effects["batch"].comparable_trials == 0
+    assert effects["batch"].average_metric_delta is None
     failures = {item.category: item for item in memory.failure_reasons}
     assert failures["infrastructure"].count == 1
     assert failures["optimization_no_gain"].count == 1

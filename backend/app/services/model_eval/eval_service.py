@@ -126,7 +126,7 @@ def run_model_evaluation(
         candidate_version_id=candidate.version_id,
         metric_deltas=deltas,
         candidate_wins=gate.decision == "allow",
-        rationale="; ".join(gate.reasons) if gate.reasons else "All deployment gates passed.",
+        rationale="；".join(gate.reasons) if gate.reasons else "全部发布门禁均已通过。",
     )
     suggestion_decision = {
         "allow": "promote",
@@ -165,17 +165,18 @@ def run_model_evaluation(
 
 
 def _summary(decision: str, deltas: dict[str, float], error_count: int) -> str:
+    decision_label = {"allow": "允许发布", "needs_review": "需要复核", "reject": "拒绝发布"}.get(decision, "等待判定")
     return (
-        f"deployment_decision={decision}; "
-        f"mAP50-95 delta={deltas['map50_95_delta']:+.3f}; "
-        f"Recall delta={deltas['recall_delta']:+.3f}; "
-        f"candidate error cases={error_count}"
+        f"发布结论={decision_label}；"
+        f"mAP50-95 变化={deltas['map50_95_delta']:+.3f}；"
+        f"召回率变化={deltas['recall_delta']:+.3f}；"
+        f"候选模型错误样本={error_count}"
     )
 
 
 def _next_actions(decision: str, reasons: list[str]) -> list[str]:
     if decision == "allow":
-        return ["Register candidate as releasable after standard approval."]
+        return ["完成标准审批后，将候选模型登记为可发布版本。"]
     if decision == "needs_review":
-        return ["Review gate risk reasons.", "Inspect false negative cases.", "Run targeted holdout replay."]
-    return ["Reject promotion.", "Inspect regression cases.", "Add failed clusters to next labeling batch."] + reasons[:2]
+        return ["复核门禁风险原因。", "检查漏检样本。", "执行针对性的独立验证集回放。"]
+    return ["拒绝当前发布申请。", "检查性能回退样本。", "将失败样本簇加入下一批标注任务。"] + [f"门禁原因：{reason}" for reason in reasons[:2]]

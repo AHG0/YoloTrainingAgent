@@ -1,14 +1,21 @@
 from pathlib import Path
 
-from sqlalchemy import create_engine, create_mock_engine, func, select
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, create_mock_engine, func, select, text
 from sqlalchemy.pool import StaticPool
 
+from backend.app.core.config import PROJECT_ROOT
 from backend.app.db.core_repositories import (
     AuditEvent,
     AuditEventRow,
     CoreRepositories,
+    HarnessCaseRow,
+    HarnessExecutionRow,
     ToolCallRow,
+    create_core_repositories,
 )
+from backend.app.models.agent_harness import HarnessCase, HarnessExecution, HarnessVersion
 from backend.app.models.dataset import DatasetVersion
 from backend.app.models.experiment import ExperimentRecord
 from backend.app.models.training import TrainingHyperParams, TrainingJob
@@ -132,7 +139,7 @@ def test_schema_contains_mysql_migration_core_tables_and_indexes() -> None:
     table_names = set(repos.training_agent_runs.row_cls.metadata.tables)
     assert {
         "training_agent_runs", "experiments", "training_jobs", "dataset_versions",
-        "tool_calls", "audit_events",
+        "tool_calls", "audit_events", "agent_harness_cases", "agent_harness_executions",
     }.issubset(table_names)
     assert {index.name for index in ToolCallRow.__table__.indexes} >= {
         "ix_tool_name_outcome", "ix_tool_calls_run_id",
@@ -154,6 +161,57 @@ def test_schema_compiles_for_mysql_dialect() -> None:
     assert "CREATE TABLE training_agent_runs" in ddl
     assert "CREATE TABLE tool_calls" in ddl
     assert "CREATE TABLE audit_events" in ddl
+    assert "CREATE TABLE agent_harness_cases" in ddl
+    assert "CREATE TABLE agent_harness_executions" in ddl
+
+
+def test_harness_repositories_persist_versioned_evidence() -> None:
+    repos, engine = _repositories()
+    version = HarnessVersion(
+        agent_version="agent-v1", prompt_version="prompt-v1",
+        context_builder_version="context-v1", decision_space_version="1.2.0",
+        tool_schema_version="tools-v1", evaluation_version="eval-v1",
+        llm_provider="test", llm_model="test-model",
+    )
+    case = HarnessCase(
+        case_id="hcase_sql", name="SQL case", task="water_leak",
+        source_run_id="run_sql", context_hash="abc", captured_version=version,
+    )
+    execution = HarnessExecution(
+        execution_id="hexec_sql", case_id=case.case_id, status="passed",
+        source_run_id="run_sql", candidate_run_id="run_sql",
+        candidate_version=version, baseline_version=version,
+        score_summary={"hard_gate_passed": True},
+    )
+
+    repos.harness_cases.upsert(case)
+    repos.harness_executions.upsert(execution)
+
+    assert repos.harness_cases.get(case.case_id) == case
+    assert repos.harness_executions.latest(1) == [execution]
+    with engine.connect() as connection:
+        assert connection.scalar(select(HarnessCaseRow.active)) is True
+        assert connection.scalar(select(HarnessExecutionRow.hard_gate_passed)) is True
+
+
+def test_harness_migration_accepts_verified_create_all_brownfield(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Reproduce the MySQL failure mode: tables exist while Alembic is at 0001."""
+    database_path = tmp_path / "brownfield.db"
+    database_url = f"sqlite:///{database_path.as_posix()}"
+    repositories = create_core_repositories(database_url)
+    assert repositories.harness_cases is not None
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    config = Config(str(PROJECT_ROOT / "alembic.ini"))
+
+    command.stamp(config, "20260715_0001")
+    command.upgrade(config, "head")
+
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20260719_0005"
 
 
 def test_training_job_repository_rejects_same_attempt_state_regression() -> None:

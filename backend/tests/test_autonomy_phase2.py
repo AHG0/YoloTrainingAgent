@@ -54,6 +54,35 @@ def _stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return datasets, experiments, leakages, campaigns
 
 
+def test_changed_hyperparameters_split_advanced_parameter_groups() -> None:
+    baseline = TrainingHyperParams(
+        epochs=4,
+        extra={
+            "optimizer": "SGD",
+            "weight_decay": 0.0005,
+            "warmup_epochs": 2.0,
+            "mosaic": 1.0,
+            "mixup": 0.0,
+            "close_mosaic": 10,
+        },
+    )
+    candidate = baseline.model_copy(deep=True)
+    candidate.extra.update({
+        "optimizer": "AdamW",
+        "weight_decay": 0.001,
+        "warmup_epochs": 1.0,
+        "mosaic": 0.2,
+        "close_mosaic": 5,
+        "freeze": 5,
+    })
+
+    changed = experiment_service.changed_hyperparameter_fields(baseline, candidate)
+
+    assert changed == [
+        "optimizer", "weight_decay", "warmup_epochs", "freeze", "augmentation_profile",
+    ]
+
+
 def test_release_holdout_requires_blind_flag() -> None:
     with pytest.raises(ValueError, match="must be blind"):
         DatasetVersion(
@@ -207,7 +236,7 @@ def test_campaign_state_stops_after_configured_no_improvement_patience(
         no_improvement_patience=2,
         max_gpu_hours=10,
     )
-    for index in (1, 2):
+    for index in (1, 2, 3):
         job = jobs.upsert(TrainingJob(
             job_id=f"job_{index}", dataset_id="train", status="succeeded", elapsed_ms=3_600_000,
         ))
@@ -227,9 +256,11 @@ def test_campaign_state_stops_after_configured_no_improvement_patience(
     assert state is not None
     assert state.status == "stopped"
     assert state.next_action == "stop"
-    assert state.used_gpu_hours == pytest.approx(2.0)
+    assert state.used_gpu_hours == pytest.approx(3.0)
     assert state.consecutive_no_improvement == 2
-    assert "no-improvement patience" in (state.stop_reason or "")
+    assert state.best_experiment_id == "exp_1"
+    assert state.best_metric == pytest.approx(0.39)
+    assert "连续无提升次数已达上限" in (state.stop_reason or "")
     assert campaigns.get("campaign_control") is not None
 
 

@@ -32,6 +32,15 @@ export const NAVIGATION_GROUPS: NavigationGroup[] = [
 
 export const PAGE_KEYS = NAVIGATION_GROUPS.flatMap((group) => group.items.map((item) => item.key));
 
+export const PAGE_PATHS: Record<PageKey, string> = {
+  dashboard: "/dashboard",
+  "agent-run": "/agent-run",
+  experiments: "/experiments",
+  benchmarks: "/benchmarks",
+  trainer: "/trainer",
+  "eval-report": "/eval-report",
+};
+
 export const PAGE_TITLES: Record<PageKey, { title: string; subtitle: string }> = {
   dashboard: { title: "系统总览", subtitle: "训练运营、服务健康、量化指标与风险状态" },
   "agent-run": { title: "自主训练", subtitle: "设置目标和成本上限，查看系统如何决策并完成训练" },

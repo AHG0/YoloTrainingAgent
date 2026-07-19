@@ -107,6 +107,34 @@ def test_submit_job_accepts_injected_executor(tmp_path: Path, monkeypatch: pytes
     assert persisted.weights_path is not None
 
 
+def test_submit_job_persists_champion_initialization_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dv_store = DatasetVersionStore(directory=tmp_path / "datasets")
+    job_store = TrainingJobStore(directory=tmp_path / "jobs")
+    monkeypatch.setattr(trainer_service, "dataset_version_store", dv_store)
+    monkeypatch.setattr(trainer_service, "training_job_store", job_store)
+    monkeypatch.setattr(trainer_service, "_managed_training_path", lambda raw: Path(raw))
+    _make_dataset(dv_store)
+    champion = tmp_path / "champion.pt"
+    champion.write_bytes(b"CHAMPION")
+
+    job = submit_job(
+        SubmitTrainingRequest(
+            dataset_id="ds_unit",
+            initial_weights_path=str(champion),
+            parent_experiment_id="exp_champion",
+        ),
+        runner=lambda *_: None,
+    )
+
+    assert job.initial_weights_path == str(champion)
+    assert job.parent_experiment_id == "exp_champion"
+    persisted = job_store.get(job.job_id)
+    assert persisted is not None
+    assert persisted.initial_weights_path == str(champion)
+
+
 def test_submit_job_ids_are_unique_within_the_same_second(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dv_store = DatasetVersionStore(directory=tmp_path / "datasets")
     job_store = TrainingJobStore(directory=tmp_path / "jobs")
@@ -182,6 +210,8 @@ def test_submit_job_dispatches_celery_without_running_in_api(
         assert persisted_before_publish is not None
         assert persisted_before_publish.celery_task_id == task_id
         assert persisted_before_publish.progress["stage"] == "queued"
+        assert persisted_before_publish.log_path is not None
+        assert persisted_before_publish.log_path.endswith(f"{job_id}.log")
         dispatched.append((job_id, task_id))
         return FakeAsyncResult(task_id)
 
@@ -202,6 +232,27 @@ def test_submit_job_dispatches_celery_without_running_in_api(
     assert persisted.status == "pending"
     assert persisted.celery_task_id == job.celery_task_id
     assert persisted.started_at is None
+    assert persisted.log_path is not None
+
+
+def test_tail_log_repairs_legacy_job_with_missing_log_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_store = TrainingJobStore(directory=tmp_path / "jobs")
+    job = TrainingJob(job_id="legacy-log-job", dataset_id="ds", status="succeeded")
+    job_store.upsert(job)
+    log_path = (
+        tmp_path / "data" / "agent_shared" / "training_jobs" / "logs" / "legacy-log-job.log"
+    )
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text("first\nlast\n", encoding="utf-8")
+    monkeypatch.setattr(trainer_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(trainer_service, "training_job_store", job_store)
+
+    assert trainer_service.tail_log(job.job_id, max_lines=1) == ["last"]
+    repaired = job_store.get(job.job_id)
+    assert repaired is not None
+    assert repaired.log_path == str(log_path)
 
 
 def test_submit_job_fails_when_celery_is_unavailable(
@@ -379,6 +430,41 @@ def test_celery_task_executes_training_runner_and_writes_artifacts(
     assert persisted.progress["stage"] == "finished"
 
 
+def test_cancelled_job_cannot_be_resurrected_by_late_worker_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_store = TrainingJobStore(directory=tmp_path / "jobs")
+    job_store.upsert(TrainingJob(
+        job_id="cancel-race",
+        dataset_id="ds_unit",
+        status="running",
+        celery_task_id="task-cancel-race",
+    ))
+    monkeypatch.setattr(trainer_service, "training_job_store", job_store)
+
+    def simulate_late_success(job, on_update):
+        cancelled = job_store.get(job.job_id)
+        assert cancelled is not None
+        cancelled.status = "cancelled"
+        cancelled.error = "cancelled by operator"
+        cancelled.error_message = cancelled.error
+        cancelled.progress = {"stage": "cancelled"}
+        job_store.upsert(cancelled)
+        job.status = "succeeded"
+        on_update(job)
+        return job
+
+    monkeypatch.setattr(trainer_runner, "run_training_job", simulate_late_success)
+
+    with pytest.raises(trainer_runner.TrainingCancelled, match="cancelled by operator"):
+        execute_train_yolo_task("cancel-race", celery_task_id="task-cancel-race")
+
+    persisted = job_store.get("cancel-race")
+    assert persisted is not None
+    assert persisted.status == "cancelled"
+    assert persisted.progress["stage"] == "cancelled"
+
+
 def test_stale_or_terminal_celery_delivery_cannot_restart_training(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -449,6 +535,52 @@ def test_reconcile_celery_failure_repairs_stuck_running_job(
     assert "CUDA out of memory" in (reconciled.error or "")
     assert reconciled.finished_at is not None
     assert reconciled.elapsed_ms > 0
+
+
+def test_reconcile_celery_success_restores_missing_log_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_store = TrainingJobStore(directory=tmp_path / "jobs")
+    job = TrainingJob(
+        job_id="completed-with-legacy-payload",
+        dataset_id="ds_unit",
+        status="running",
+        execution_backend="celery",
+        celery_task_id="successful-task",
+        log_path=None,
+        progress={"stage": "training", "epoch": 1, "epochs": 1},
+        hyper_params=TrainingHyperParams(epochs=1),
+    )
+    job_store.upsert(job)
+
+    class SuccessfulResult:
+        state = "SUCCESS"
+        result = {
+            "status": "succeeded",
+            # Legacy Celery results did not contain log_path.
+            "progress": {"stage": "finished", "epoch": 1, "epochs": 1, "percent": 100.0},
+            "result_metrics": {"map50": 0.5},
+        }
+
+    monkeypatch.setattr(trainer_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(trainer_service, "training_job_store", job_store)
+    monkeypatch.setattr(
+        "backend.app.tasks.celery_app.celery_app.AsyncResult",
+        lambda _task_id: SuccessfulResult(),
+    )
+
+    reconciled = trainer_service.reconcile_job(job)
+
+    assert reconciled.status == "succeeded"
+    assert reconciled.log_path == str(
+        tmp_path
+        / "data"
+        / "agent_shared"
+        / "training_jobs"
+        / "logs"
+        / "completed-with-legacy-payload.log"
+    )
+    assert job_store.get(job.job_id).log_path == reconciled.log_path
 
 
 def test_celery_configuration_prevents_hourly_duplicate_long_training() -> None:

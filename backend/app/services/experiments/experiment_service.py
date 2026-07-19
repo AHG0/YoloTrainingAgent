@@ -30,7 +30,7 @@ from backend.app.stores import (
     training_job_store,
 )
 
-TUNABLE_FIELDS = ("base_weights", "epochs", "imgsz", "batch", "lr0", "patience", "device", "extra")
+TUNABLE_FIELDS = ("base_weights", "epochs", "imgsz", "batch", "lr0", "patience", "device")
 _EXPERIMENT_RESERVATION_LOCK = threading.RLock()
 
 
@@ -72,7 +72,22 @@ def dataset_lineage_root(dataset: DatasetVersion) -> str:
 
 
 def changed_hyperparameter_fields(base: TrainingHyperParams, candidate: TrainingHyperParams) -> list[str]:
-    return [field for field in TUNABLE_FIELDS if getattr(base, field) != getattr(candidate, field)]
+    changed = [field for field in TUNABLE_FIELDS if getattr(base, field) != getattr(candidate, field)]
+    base_extra = base.extra or {}
+    candidate_extra = candidate.extra or {}
+    changed_extra_keys = {
+        key for key in set(base_extra) | set(candidate_extra)
+        if base_extra.get(key) != candidate_extra.get(key)
+    }
+    direct_groups = ("optimizer", "weight_decay", "warmup_epochs", "freeze")
+    changed.extend(group for group in direct_groups if group in changed_extra_keys)
+    augmentation_keys = {"mosaic", "mixup", "scale", "close_mosaic"}
+    if changed_extra_keys & augmentation_keys:
+        changed.append("augmentation_profile")
+    known_extra_keys = set(direct_groups) | augmentation_keys
+    if changed_extra_keys - known_extra_keys:
+        changed.append("extra")
+    return changed
 
 
 def best_baseline(
@@ -171,7 +186,10 @@ def experiment_memory_snapshot(
             entry["trials"] += 1
             entry["confounded_trials"] += int(len(item.changed_fields) > 1)
             entry["last_experiment_id"] = item.experiment_id
-            if comparable:
+            # A delta from a multi-group change cannot identify the effect of
+            # any individual parameter.  Keep it in the audit counters but do
+            # not feed it back as causal optimization evidence.
+            if comparable and len(item.changed_fields) == 1:
                 entry["comparable_trials"] += 1
                 entry["improved_trials"] += int(item.improved is True)
                 entry["deltas"].append(delta)
@@ -677,12 +695,13 @@ def complete_experiment(
     if job.status != "succeeded":
         record.improved = False
         record.decision = "stop"
-        record.stop_reason = job.error_message or job.error or "training job did not succeed"
+        raw_error = job.error_message or job.error
+        record.stop_reason = f"训练任务失败：{raw_error}" if raw_error else "训练任务未成功完成"
     elif record.budget.primary_metric not in finite_metrics:
         record.improved = False
         record.decision = "stop"
         record.stop_reason = (
-            f"primary metric missing from experiment result: {record.budget.primary_metric}"
+            f"实验结果缺少主指标：{record.budget.primary_metric}"
         )
     elif baseline and comparable_baseline:
         keys = set(finite_metrics) & set(baseline.metrics)
@@ -696,16 +715,16 @@ def complete_experiment(
         record.improved = delta is not None and delta >= record.budget.min_improvement
         record.decision = "keep" if record.improved else "reject"
         if not record.improved:
-            record.stop_reason = f"{primary} improvement below {record.budget.min_improvement:.6f}"
+            record.stop_reason = f"{primary} 的提升低于最小要求 {record.budget.min_improvement:.6f}"
     else:
         record.improved = None
         record.decision = "keep" if job.status == "succeeded" else "stop"
         if job.status != "succeeded":
-            record.stop_reason = "baseline experiment failed"
+            record.stop_reason = "历史基线实验失败"
         elif baseline and not comparable_baseline:
             record.stop_reason = None
             record.evidence["baseline_comparison_skipped"] = (
-                f"incomparable metric source or holdout: baseline_source={baseline_source}"
+                f"指标来源或独立验证集不可比较：baseline_source={baseline_source}"
             )
     record.updated_at = _now_iso()
     saved = experiment_store.upsert(record)
@@ -725,23 +744,36 @@ def sync_campaign_state(campaign_id: str) -> CampaignState | None:
     consumed = [item for item in experiments if _consumes_experiment_budget(item)]
     terminal = [item for item in experiments if item.status in {"succeeded", "failed", "rejected"}]
     used_ms = 0
+    used_epochs = 0
     for item in consumed:
         job = training_job_store.get(item.job_id) if item.job_id else None
         used_ms += int(job.elapsed_ms if job else 0)
+        completed = int((job.progress.get("epoch") if job else 0) or 0)
+        used_epochs += (
+            min(item.hyper_params.epochs, completed)
+            if job is not None and job.status in {"succeeded", "failed", "cancelled"} and completed > 0
+            else item.hyper_params.epochs
+        )
     comparable = [
         item for item in experiments
         if item.status == "succeeded"
-        and item.decision == "keep"
         and first.budget.primary_metric in item.metrics
         and math.isfinite(float(item.metrics[first.budget.primary_metric]))
     ]
     best = max(comparable, key=lambda item: item.metrics[first.budget.primary_metric], default=None)
+    has_release_candidate = any(item.decision == "keep" for item in comparable)
+    # Campaign search progress is independent from the release baseline gate.
+    # A candidate may improve on earlier Campaign rounds while still being
+    # correctly rejected against a stronger production baseline.
     no_improvement = 0
-    for item in reversed(terminal):
-        if item.improved is False:
-            no_improvement += 1
+    best_seen: float | None = None
+    for item in comparable:
+        metric = float(item.metrics[first.budget.primary_metric])
+        if best_seen is None or metric >= best_seen + first.budget.min_improvement:
+            best_seen = metric
+            no_improvement = 0
         else:
-            break
+            no_improvement += 1
     state = CampaignState(
         campaign_id=campaign_id,
         task=first.task,
@@ -749,7 +781,7 @@ def sync_campaign_state(campaign_id: str) -> CampaignState | None:
         status=previous.status if previous else "active",
         budget=first.budget,
         used_rounds=len(consumed),
-        used_epochs=sum(item.hyper_params.epochs for item in consumed),
+        used_epochs=used_epochs,
         used_gpu_hours=round(used_ms / 3_600_000, 6),
         failed_rounds=sum(item.status == "failed" for item in terminal),
         consecutive_no_improvement=no_improvement,
@@ -759,26 +791,36 @@ def sync_campaign_state(campaign_id: str) -> CampaignState | None:
         created_at=previous.created_at if previous else first.created_at,
         updated_at=_now_iso(),
     )
+    has_active = any(
+        item.status in {"planned", "running", "evaluating"} for item in experiments
+    )
+    if has_active:
+        # Reserving the final budget slot is not the same as completing it.
+        # Keep the Campaign active until the terminal result is persisted so a
+        # Benchmark cannot enqueue the next search arm prematurely.
+        state.status = "active"
+        state.next_action = "wait"
+        state.stop_reason = None
+        return campaign_state_store.upsert(state)
     reasons: list[str] = []
     if state.used_rounds >= state.budget.max_rounds:
-        reasons.append(f"round budget exhausted: {state.used_rounds}/{state.budget.max_rounds}")
+        reasons.append(f"实验次数预算已用完：{state.used_rounds}/{state.budget.max_rounds}")
     if state.used_epochs >= state.budget.max_total_epochs:
-        reasons.append(f"epoch budget exhausted: {state.used_epochs}/{state.budget.max_total_epochs}")
+        reasons.append(f"累计训练轮数预算已用完：{state.used_epochs}/{state.budget.max_total_epochs}")
     if state.used_gpu_hours >= state.budget.max_gpu_hours:
-        reasons.append(f"GPU-hour budget exhausted: {state.used_gpu_hours:.3f}/{state.budget.max_gpu_hours:.3f}")
+        reasons.append(f"GPU 小时预算已用完：{state.used_gpu_hours:.3f}/{state.budget.max_gpu_hours:.3f}")
     if state.failed_rounds > 0 and state.failed_rounds >= state.budget.max_failed_rounds:
-        reasons.append(f"failed-round budget exhausted: {state.failed_rounds}/{state.budget.max_failed_rounds}")
+        reasons.append(f"失败实验次数已达上限：{state.failed_rounds}/{state.budget.max_failed_rounds}")
     if state.consecutive_no_improvement >= state.budget.no_improvement_patience:
         reasons.append(
-            "no-improvement patience exhausted: "
+            "连续无提升次数已达上限："
             f"{state.consecutive_no_improvement}/{state.budget.no_improvement_patience}"
         )
     if reasons:
         state.status = "stopped"
-        state.next_action = "release_review" if state.best_experiment_id else "stop"
+        state.next_action = "release_review" if has_release_candidate else "stop"
         state.stop_reason = "; ".join(reasons)
-    elif any(item.status in {"planned", "running", "evaluating"} for item in experiments):
-        state.next_action = "wait"
     else:
+        state.status = "active"
         state.next_action = "launch"
     return campaign_state_store.upsert(state)

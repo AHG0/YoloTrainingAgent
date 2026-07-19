@@ -277,6 +277,9 @@ def llm_compare_versions(state: ModelEvalState) -> ModelEvalState:
         actions = [str(a).strip() for a in (payload.get("next_actions") or []) if str(a).strip()]
         narrative = str(payload.get("narrative") or "").strip() or fallback_narrative
         rationale = str(payload.get("deployment_rationale") or "").strip() or fallback_narrative
+        chinese_outputs = [narrative, rationale, *(actions or fallback_actions)]
+        if any(not any("\u4e00" <= char <= "\u9fff" for char in text) for text in chinese_outputs):
+            raise ValueError("模型评估结论必须全部使用中文")
         suggestion = DeploymentSuggestion(
             target_version_id=state["candidate_version_id"],
             decision=decision_raw,  # type: ignore[arg-type]

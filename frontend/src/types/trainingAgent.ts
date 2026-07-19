@@ -95,7 +95,14 @@ export type TrainingAgentRun = {
     outcome: string;
     summary: string;
     result?: unknown;
+    origin?: "legacy" | "llm_native" | "llm_json_contract" | "llm_content_recovery" | "llm_json_recovery" | "protocol_recovery" | "runtime_controlled" | "policy" | "system";
+    execution_source?: "legacy" | "live" | "harness_cassette" | "internal";
+    decision_turn?: number;
+    call_id?: string;
+    latency_ms?: number;
   }>;
+  runtime_version?: Record<string, string>;
+  decision_context?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
 };

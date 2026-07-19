@@ -4,6 +4,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.app.api.routes.active_sampler import router as active_sampler_router
 from backend.app.api.routes.agent import router as agent_router
+from backend.app.api.routes.agent_harness import router as agent_harness_router
 from backend.app.api.routes.alarms import router as alarms_router
 from backend.app.api.routes.autolabel import router as autolabel_router
 from backend.app.api.routes.datasets import router as datasets_router
@@ -66,6 +67,7 @@ def create_app() -> FastAPI:
     app.include_router(datasets_router, prefix="/api")
     app.include_router(trainer_router, prefix="/api")
     app.include_router(training_agent_router, prefix="/api")
+    app.include_router(agent_harness_router, prefix="/api")
     app.include_router(trace_router, prefix="/api")
     app.include_router(reviews_router, prefix="/api")
     app.include_router(uploads_router, prefix="/api")

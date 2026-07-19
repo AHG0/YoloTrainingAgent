@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -84,6 +85,104 @@ def test_compact_planner_context_preserves_structured_experiment_memory():
     assert history["experiments"][0]["changed_fields"] == ["epochs"]
 
 
+def test_compact_planner_context_excludes_history_outside_current_decision_space(monkeypatch):
+    dataset = _dataset("dataset")
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    request = TrainingAgentRequest(
+        task="water_leak",
+        dataset_id="dataset",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=8, preferred_model="yolo11n.pt"),
+    )
+    valid = {
+        "base_weights": "yolo11n.pt", "epochs": 2, "imgsz": 320,
+        "batch": 8, "lr0": 0.02, "patience": 2,
+    }
+    invalid = {**valid, "lr0": 0.1}
+    context = training_agent._compact_discovery_context({
+        "list_training_history": {
+            "top_configurations": [
+                {"experiment_ids": ["exp_invalid"], "hyper_params": invalid},
+                {"experiment_ids": ["exp_valid"], "hyper_params": valid},
+            ],
+            "experiments": [
+                {"experiment_id": "exp_invalid", "hyper_params": invalid},
+                {"experiment_id": "exp_valid", "hyper_params": valid},
+            ],
+        },
+    }, request=request)
+
+    assert [item["experiment_ids"][0] for item in context["history"]["top_configurations"]] == ["exp_valid"]
+    assert [item["experiment_id"] for item in context["history"]["experiments"]] == ["exp_valid"]
+
+
+def test_campaign_novelty_guard_changes_duplicate_candidate(monkeypatch):
+    request = TrainingAgentRequest(
+        task="water_leak",
+        campaign_id="campaign-novelty",
+        dataset_id="dataset",
+        constraints=TrainingAgentConstraints(max_epochs=20, max_batch=16, preferred_model="yolo11n.pt"),
+    )
+    previous = SimpleNamespace(
+        campaign_id="campaign-novelty",
+        experiment_id="exp_previous",
+        dataset_id="dataset",
+        hyper_params=TrainingHyperParams(
+            base_weights="yolo11n.pt", epochs=2, imgsz=320, batch=8,
+            lr0=0.02, patience=2, device="0", seed=1,
+        ),
+    )
+    monkeypatch.setattr(training_agent.experiment_store, "list", lambda: [previous])
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [_dataset("dataset")])
+    candidate = {
+        "dataset_id": "dataset", "base_weights": "yolo11n.pt", "epochs": 2,
+        "imgsz": 320, "batch": 8, "lr0": 0.02, "patience": 2,
+        "optimizer": "SGD", "freeze": 0, "augmentation_profile": "balanced",
+        "rationale": "使用历史证据建立受控训练方案",
+    }
+
+    selected, audit = training_agent._ensure_campaign_novelty(request, candidate)
+
+    assert audit["applied"] is True
+    assert audit["changed_group"] == "epochs"
+    assert selected["epochs"] == 4
+    assert selected["rationale"].startswith("检测到当前 Campaign")
+
+
+def test_campaign_novelty_guard_uses_recall_feedback(monkeypatch):
+    request = TrainingAgentRequest(
+        task="water_leak",
+        campaign_id="campaign-recall",
+        dataset_id="dataset",
+        constraints=TrainingAgentConstraints(max_epochs=8, max_batch=16, preferred_model="yolo11n.pt"),
+    )
+    previous = SimpleNamespace(
+        campaign_id="campaign-recall",
+        experiment_id="exp_recall",
+        dataset_id="dataset",
+        job_id=None,
+        metrics={"map50_95": 0.4, "precision": 0.9, "recall": 0.5},
+        hyper_params=TrainingHyperParams(
+            base_weights="yolo11n.pt", epochs=4, imgsz=320, batch=8,
+            lr0=0.02, patience=2, device="0", seed=1,
+        ),
+    )
+    monkeypatch.setattr(training_agent.experiment_store, "list", lambda: [previous])
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [_dataset("dataset")])
+    candidate = {
+        "dataset_id": "dataset", "base_weights": "yolo11n.pt", "epochs": 4,
+        "imgsz": 320, "batch": 8, "lr0": 0.02, "patience": 2,
+        "optimizer": "SGD", "freeze": 0, "augmentation_profile": "balanced",
+        "rationale": "继续探索当前训练配置",
+    }
+
+    selected, audit = training_agent._ensure_campaign_novelty(request, candidate)
+
+    assert audit["applied"] is True
+    assert audit["changed_group"] == "augmentation_profile"
+    assert selected["augmentation_profile"] == "small_object"
+    assert "召回率低于精确率" in audit["selection_reason"]
+
+
 def test_history_reranker_exploits_best_same_budget_configuration():
     request = TrainingAgentRequest(
         task="water_leak",
@@ -98,7 +197,7 @@ def test_history_reranker_exploits_best_same_budget_configuration():
         "batch": 8,
         "lr0": 0.02,
         "patience": 2,
-        "rationale": "LLM proposal",
+        "rationale": "模型根据数据规模生成训练方案",
     }
     history = {
         "top_configurations": [
@@ -144,14 +243,18 @@ def test_history_reranker_guards_cold_start_learning_rate_boundary():
     proposal = {
         "dataset_id": "dataset", "base_weights": "yolo11n.pt", "epochs": 2,
         "imgsz": 320, "batch": 8, "lr0": 0.02, "patience": 2,
-        "rationale": "boundary proposal",
+        "rationale": "使用边界参数验证约束规则",
     }
 
     selected, audit = training_agent._history_guided_candidate(request, proposal, {"top_configurations": []})
 
     assert audit["applied"] is True
-    assert audit["mode"] == "cold_start_boundary_guard"
+    assert audit["mode"] == "cold_start_control_replication"
     assert selected["lr0"] == pytest.approx(0.01)
+    assert selected["base_weights"] == "yolo11n.pt"
+    assert selected["imgsz"] == 320
+    assert selected["batch"] == 8
+    assert selected["warmup_epochs"] == pytest.approx(3.0)
 
 
 def test_history_reranker_uses_cost_efficiency_when_objective_requests_it():
@@ -163,7 +266,7 @@ def test_history_reranker_uses_cost_efficiency_when_objective_requests_it():
     )
     proposal = {
         "dataset_id": "dataset", "base_weights": "yolo11s.pt", "epochs": 2,
-        "imgsz": 640, "batch": 8, "lr0": 0.016, "patience": 1, "rationale": "quality",
+        "imgsz": 640, "batch": 8, "lr0": 0.016, "patience": 1, "rationale": "验证数据质量约束",
     }
     history = {"top_configurations": [
         {
@@ -233,7 +336,7 @@ def test_execute_exports_submits_and_analyzes(monkeypatch, tmp_path: Path):
     assert run.job_id == "job_agent_test"
     assert run.analysis is not None
     assert run.analysis.normalized_metrics["map50"] == 0.86
-    assert any("recall trails precision" in risk for risk in run.analysis.risks)
+    assert any("召回率明显低于精确率" in risk for risk in run.analysis.risks)
     assert experiment.status == "evaluating"
     assert experiment.evidence["holdout_evaluation_status"] == "pending"
     assert [call.tool for call in run.tool_calls][-2:] == ["export_yolo_dataset", "submit_yolo_training"]
@@ -276,7 +379,7 @@ def test_analysis_reports_failed_job(monkeypatch):
     report = analyze_training_job(job)
 
     assert report.ready_for_review is False
-    assert "CUDA out of memory" in report.risks
+    assert any("CUDA out of memory" in risk for risk in report.risks)
     assert report.next_actions
 
 
@@ -287,7 +390,7 @@ def test_analysis_treats_cancelled_job_as_terminal(monkeypatch):
     report = analyze_training_job(job)
 
     assert report.status == "cancelled"
-    assert report.headline == "Training was cancelled."
+    assert report.headline == "训练已取消。"
     assert report.ready_for_review is False
 
 
@@ -458,7 +561,12 @@ def test_native_tool_agent_discovers_and_submits(monkeypatch):
     monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True, "cuda_device_count": 1})
     monkeypatch.setattr(training_agent, "history_snapshot", lambda *_args: {"experiments": [], "best_baseline_experiment_id": None})
     monkeypatch.setattr(training_agent, "validate_experiment_policy", lambda *_args: (dataset, None, [], 1))
-    experiment = type("Experiment", (), {"experiment_id": "exp_native", "job_id": None, "status": "planned"})()
+    experiment = type("Experiment", (), {
+        "experiment_id": "exp_native",
+        "job_id": None,
+        "status": "planned",
+        "evidence": {},
+    })()
     monkeypatch.setattr(training_agent, "create_experiment", lambda *_args, **_kwargs: experiment)
     monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
     monkeypatch.setattr(training_agent, "export_dataset", lambda _: type("Export", (), {"train_count": 1780, "val_count": 20})())
@@ -484,7 +592,7 @@ def test_native_tool_agent_discovers_and_submits(monkeypatch):
             return Message([{"id": "s1", "name": "submit_yolo_training", "args": {
                 "dataset_id": "native_ds", "base_weights": "yolo11s.pt", "epochs": 24,
                 "imgsz": 640, "batch": 8, "lr0": 0.006, "patience": 10,
-                "rationale": "GPU is available and the medium dataset supports a small YOLO11 model.",
+                "rationale": "GPU 资源可用，中等规模数据集适合使用 YOLO11 小模型。",
             }}])
 
     monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: NativePlanner())
@@ -537,7 +645,7 @@ def test_native_tool_agent_recovers_plain_text_without_repeating_discovery(monke
             return Message([{"id": "final", "name": "finalize_training_plan", "args": {
                 "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt", "epochs": 20,
                 "imgsz": 640, "batch": 8, "lr0": 0.005, "patience": 8,
-                "rationale": "Use the available GPU and a small model for a bounded baseline.",
+                "rationale": "使用可用 GPU 和小模型建立成本受限的训练基线。",
             }}])
 
     monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Planner())
@@ -582,7 +690,7 @@ def test_native_tool_agent_uses_read_only_and_json_protocol_recovery(monkeypatch
             proposal = {
                 "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt", "epochs": 20,
                 "imgsz": 640, "batch": 8, "lr0": 0.005, "patience": 8,
-                "rationale": "Fallback JSON remains an LLM decision and passes the same policy schema.",
+                "rationale": "恢复后的 JSON 仍由模型决策，并通过相同策略约束。",
             }
             kwargs["validator"](proposal)
             return proposal, Invocation()
@@ -652,7 +760,7 @@ def test_native_tool_agent_rejects_unapproved_weights_and_stops(monkeypatch):
                 ])
             return Message([{"id": "bad", "name": "finalize_training_plan", "args": {
                 "dataset_id": "safe_ds", "base_weights": "evil.pt", "epochs": 10,
-                "imgsz": 640, "batch": 2, "lr0": 0.01, "patience": 5, "rationale": "bad",
+                "imgsz": 640, "batch": 2, "lr0": 0.01, "patience": 5, "rationale": "测试非法权重是否被阻断",
             }}])
 
     planner = BadPlanner()
@@ -681,10 +789,10 @@ def test_native_result_reviewer_uses_metrics_tool(monkeypatch):
             if self.turn == 1:
                 return Message([{"id": "inspect", "name": "inspect_training_result", "args": {}}])
             return Message([{"id": "final", "name": "finalize_training_analysis", "args": {
-                "headline": "Strong mAP but recall needs review.",
-                "strengths": ["mAP50 is 0.86"],
-                "risks": ["recall is below precision"],
-                "next_actions": ["evaluate on locked holdout"],
+                "headline": "mAP 表现较好，但召回率仍需复核。",
+                "strengths": ["mAP50 达到 0.86"],
+                "risks": ["召回率低于精确率"],
+                "next_actions": ["在锁定的独立验证集上评估"],
                 "ready_for_review": True,
             }}])
 
@@ -716,9 +824,9 @@ def test_native_result_reviewer_retries_plain_text_response(monkeypatch):
             if self.turn == 2:
                 return Message([{"id": "inspect", "name": "inspect_training_result", "args": {}}])
             return Message([{"id": "final", "name": "finalize_training_analysis", "args": {
-                "headline": "Review recovered after protocol correction.",
-                "strengths": ["mAP50 is 0.86"], "risks": [],
-                "next_actions": ["evaluate on locked holdout"], "ready_for_review": True,
+                "headline": "协议修正后已恢复结果复盘。",
+                "strengths": ["mAP50 达到 0.86"], "risks": [],
+                "next_actions": ["在锁定的独立验证集上评估"], "ready_for_review": True,
             }}])
 
     monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Reviewer())
@@ -982,7 +1090,7 @@ def test_campaign_stops_at_round_budget_without_launching(monkeypatch, tmp_path)
         launcher=lambda _request: pytest.fail("budget-exhausted campaign must not launch another round"),
     )
 
-    assert "round budget exhausted" in experiment.evidence["campaign_stop_reason"]
+    assert "实验次数预算已用完" in experiment.evidence["campaign_stop_reason"]
 
 
 def test_auto_protocol_reads_development_history_when_separated_ids_are_present(monkeypatch):
@@ -1068,7 +1176,7 @@ def test_json_contract_mode_uses_one_llm_decision_without_native_tool_probe(monk
             proposal = {
                 "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt",
                 "epochs": 10, "imgsz": 640, "batch": 4, "lr0": 0.01,
-                "patience": 5, "rationale": "bounded single-inference decision",
+                "patience": 5, "rationale": "采用单次推理生成成本受限的训练决策",
             }
             kwargs["validator"](proposal)
             invocation = type("Invocation", (), {
@@ -1104,10 +1212,10 @@ def test_json_contract_result_reviewer_uses_one_schema_call_without_native_probe
         def invoke_json(self, _system, _human, **kwargs):
             self.json_calls += 1
             review = {
-                "headline": "Finite training metrics are ready for evaluation.",
-                "strengths": ["mAP50 is available"],
+                "headline": "已获得有效训练指标，可以进入评估。",
+                "strengths": ["已获得 mAP50 指标"],
                 "risks": [],
-                "next_actions": ["evaluate on the development dataset"],
+                "next_actions": ["在开发验证集上执行评估"],
                 "ready_for_review": True,
             }
             kwargs["validator"](review)
@@ -1146,7 +1254,7 @@ def test_native_batch_executes_discovery_before_an_earlier_final_call(monkeypatc
             {"id": "final", "name": "finalize_training_plan", "args": {
                 "dataset_id": dataset.dataset_id, "base_weights": "yolo11n.pt",
                 "epochs": 10, "imgsz": 640, "batch": 4, "lr0": 0.01,
-                "patience": 5, "rationale": "all calls returned in one unordered batch",
+                "patience": 5, "rationale": "模型在一个无序批次中返回全部工具调用",
             }},
             {"id": "history", "name": "list_training_history", "args": {"scope": "same_task_and_dataset_lineage"}},
             {"id": "quality", "name": "inspect_dataset_quality", "args": {"scope": "training_candidates"}},
@@ -1186,5 +1294,5 @@ def test_first_comparable_experiment_is_reported_as_baseline_not_regression():
     finalized = training_agent._finalize_experiment_analysis(analysis, experiment)
 
     assert finalized.ready_for_review is True
-    assert "first comparable baseline" in finalized.headline.lower()
-    assert not any("regression" in risk.lower() for risk in finalized.risks)
+    assert "首个可比较基线" in finalized.headline
+    assert not any("回退" in risk for risk in finalized.risks)

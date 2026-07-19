@@ -1,6 +1,7 @@
 services:
   mysql:
     image: mysql:8.4
+    restart: unless-stopped
     ports:
       - "3307:3306"
     environment:
@@ -19,29 +20,59 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
       - "6379:6379"
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
-  api:
+  migrate:
+    image: gdsagent-api:latest
     build:
       context: .
-      dockerfile: backend/Dockerfile
+      dockerfile: backend/Dockerfile.api
     env_file:
       - .env
     depends_on:
-      - redis
-      - mysql
+      mysql:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
+      - STORAGE_BACKEND=mysql
+      - DATABASE_AUTO_CREATE_SCHEMA=false
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+
+  api:
+    image: gdsagent-api:latest
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.api
+    env_file:
+      - .env
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
       - STORAGE_BACKEND=mysql
+      - DATABASE_AUTO_CREATE_SCHEMA=false
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${API_PORT:-7000}:8000"
     volumes:
       - ./data:/app/data
     healthcheck:
@@ -56,15 +87,22 @@ services:
       dockerfile: backend/Dockerfile
     env_file:
       - .env
+    restart: unless-stopped
     depends_on:
-      - redis
-      - mysql
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
       - STORAGE_BACKEND=mysql
+      - DATABASE_AUTO_CREATE_SCHEMA=false
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
     command:
       [
         "celery",
@@ -80,21 +118,51 @@ services:
     volumes:
       - ./data:/app/data
 
+  scheduler:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.api
+    env_file:
+      - .env
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
+      - STORAGE_BACKEND=mysql
+      - DATABASE_AUTO_CREATE_SCHEMA=false
+    command: ["celery", "-A", "backend.app.tasks.celery_app.celery_app", "beat", "--loglevel=INFO"]
+    volumes:
+      - ./data:/app/data
+
   worker-gpu:
     build:
       context: .
       dockerfile: backend/Dockerfile
     env_file:
       - .env
+    restart: unless-stopped
     depends_on:
-      - redis
-      - mysql
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - DATABASE_URL=mysql+pymysql://${MYSQL_USER:-gdsagent}:${MYSQL_PASSWORD:-gdsagent_dev}@mysql:3306/${MYSQL_DATABASE:-gdsagent}?charset=utf8mb4
       - STORAGE_BACKEND=mysql
+      - DATABASE_AUTO_CREATE_SCHEMA=false
     command:
       [
         "celery",

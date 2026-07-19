@@ -37,6 +37,8 @@ def contract_check(repositories: CoreRepositories) -> dict[str, tuple[str, ...]]
         "benchmarks": ("get", "list", "root", "latest", "upsert", "delete"),
         "campaign_states": ("get", "list", "root", "latest", "upsert", "delete"),
         "leakage_reports": ("get", "list", "root", "latest", "upsert", "delete"),
+        "harness_cases": ("get", "list", "root", "latest", "upsert", "delete"),
+        "harness_executions": ("get", "list", "root", "latest", "upsert", "delete"),
     }
     missing: dict[str, tuple[str, ...]] = {}
     for name, methods in required.items():

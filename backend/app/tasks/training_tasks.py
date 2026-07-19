@@ -8,6 +8,52 @@ from backend.app.services.trainer import trainer_runner, trainer_service
 from backend.app.tasks.celery_app import celery_app
 
 
+@celery_app.task(name="gdsagent.dispatch_outbox_task", queue=settings.agent_control_task_queue)
+def dispatch_outbox_task() -> dict[str, int]:
+    from backend.app.services.distributed import dispatch_outbox_once
+
+    return dispatch_outbox_once(limit=100)
+
+
+@celery_app.task(
+    name="gdsagent.recover_orphaned_executions_task",
+    queue=settings.agent_control_task_queue,
+)
+def recover_orphaned_executions_task() -> dict[str, int]:
+    from backend.app.services.distributed import recover_orphaned_executions_once
+
+    return recover_orphaned_executions_once(limit=100)
+
+
+@celery_app.task(
+    bind=True,
+    name="gdsagent.advance_benchmark_task",
+    queue=settings.agent_control_task_queue,
+)
+def advance_benchmark_task(
+    self,
+    benchmark_id: str,
+    execution_claim_id: str | None = None,
+    execution_owner_id: str | None = None,
+    execution_fencing_token: int | None = None,
+) -> dict[str, Any]:
+    from backend.app.services.agents.training_agent import run_training_agent
+    from backend.app.services.benchmarks import advance_benchmark
+    from backend.app.services.distributed import fenced_execution
+
+    def launch_from_worker(request):
+        return run_training_agent(
+            request,
+            submitter=lambda submit_request: trainer_service.submit_job(
+                submit_request, queue_prevalidated=True
+            ),
+        )
+
+    with fenced_execution(execution_claim_id, execution_owner_id, execution_fencing_token):
+        benchmark = advance_benchmark(benchmark_id, launcher=launch_from_worker)
+        return benchmark.model_dump(mode="json")
+
+
 def execute_training_agent_task(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Plan and submit one Agent run in the persistent worker process."""
     from backend.app.models.training_agent import TrainingAgentRequest
@@ -56,8 +102,18 @@ def execute_training_agent_task(run_id: str, payload: dict[str, Any]) -> dict[st
     name="gdsagent.run_training_agent_task",
     queue=settings.agent_control_task_queue,
 )
-def run_training_agent_task(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    return execute_training_agent_task(run_id, payload)
+def run_training_agent_task(
+    self,
+    run_id: str,
+    payload: dict[str, Any],
+    execution_claim_id: str | None = None,
+    execution_owner_id: str | None = None,
+    execution_fencing_token: int | None = None,
+) -> dict[str, Any]:
+    from backend.app.services.distributed import fenced_execution
+
+    with fenced_execution(execution_claim_id, execution_owner_id, execution_fencing_token):
+        return execute_training_agent_task(run_id, payload)
 
 
 def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> dict[str, Any]:
@@ -82,6 +138,7 @@ def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> d
         return {
             "job_id": job.job_id,
             "status": job.status,
+            "log_path": job.log_path,
             "artifact_uri": job.artifact_uri,
             "weights_path": job.weights_path,
             "metrics_path": job.metrics_path,
@@ -120,15 +177,30 @@ def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> d
         job.celery_task_id = celery_task_id
         trainer_service.training_job_store.upsert(job)
 
-    result = trainer_runner.run_training_job(
-        job,
-        trainer_service.training_job_store.upsert,
-    )
+    def persist_with_terminal_fence(updated_job: Any) -> None:
+        persisted = trainer_service.training_job_store.get(job_id)
+        if persisted is not None and persisted.status == "cancelled":
+            # The API/control plane owns cancellation. A late batch callback or
+            # final worker result must never resurrect the job as running or
+            # succeeded. Raising also asks Ultralytics to stop at the next
+            # callback instead of continuing to consume GPU budget.
+            updated_job.status = "cancelled"
+            updated_job.error = persisted.error
+            updated_job.error_message = persisted.error_message
+            updated_job.finished_at = persisted.finished_at
+            updated_job.progress = {**updated_job.progress, "stage": "cancelled"}
+            raise trainer_runner.TrainingCancelled(
+                persisted.error_message or persisted.error or "training job cancelled"
+            )
+        trainer_service.training_job_store.upsert(updated_job)
+
+    result = trainer_runner.run_training_job(job, persist_with_terminal_fence)
     if result.status == "failed":
         raise RuntimeError(result.error_message or result.error or f"training job failed: {job_id}")
     return {
         "job_id": result.job_id,
         "status": result.status,
+        "log_path": result.log_path,
         "artifact_uri": result.artifact_uri,
         "weights_path": result.weights_path,
         "metrics_path": result.metrics_path,
@@ -140,26 +212,44 @@ def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> d
 
 
 @celery_app.task(bind=True, name="gdsagent.train_yolo_task", queue=settings.trainer_task_queue)
-def train_yolo_task(self, job_id: str) -> dict[str, Any]:
-    result = execute_train_yolo_task(job_id, celery_task_id=self.request.id)
-    try:
-        advance_training_campaign_task.delay(job_id)
-    except Exception as exc:
-        job = trainer_service.training_job_store.get(job_id)
-        if job is not None:
-            job.notes = (
-                f"{job.notes}\ncampaign_advance_enqueue_failed={exc.__class__.__name__}: {exc}"
-            ).strip()
-            trainer_service.training_job_store.upsert(job)
-    return result
+def train_yolo_task(
+    self,
+    job_id: str,
+    execution_claim_id: str | None = None,
+    execution_owner_id: str | None = None,
+    execution_fencing_token: int | None = None,
+) -> dict[str, Any]:
+    from backend.app.services.distributed import (
+        distributed_execution_enabled,
+        enqueue_distributed_task,
+        fenced_execution,
+    )
+
+    with fenced_execution(execution_claim_id, execution_owner_id, execution_fencing_token):
+        result = execute_train_yolo_task(job_id, celery_task_id=self.request.id)
+        try:
+            if distributed_execution_enabled():
+                enqueue_distributed_task(
+                    aggregate_type="training_job",
+                    aggregate_id=job_id,
+                    operation="advance_campaign",
+                    task_name="gdsagent.advance_training_campaign_task",
+                    queue=settings.agent_control_task_queue,
+                    args=[job_id],
+                )
+            else:
+                advance_training_campaign_task.delay(job_id)
+        except Exception as exc:
+            job = trainer_service.training_job_store.get(job_id)
+            if job is not None:
+                job.notes = (
+                    f"{job.notes}\ncampaign_advance_enqueue_failed={exc.__class__.__name__}: {exc}"
+                ).strip()
+                trainer_service.training_job_store.upsert(job)
+        return result
 
 
-@celery_app.task(
-    bind=True,
-    name="gdsagent.advance_training_campaign_task",
-    queue=settings.agent_control_task_queue,
-)
-def advance_training_campaign_task(self, job_id: str) -> dict[str, Any]:
+def _execute_advance_training_campaign_task(self, job_id: str) -> dict[str, Any]:
     from backend.app.services.agents.training_agent import (
         advance_training_campaign,
         run_training_agent,
@@ -196,6 +286,24 @@ def advance_training_campaign_task(self, job_id: str) -> dict[str, Any]:
         "experiment_id": advanced.experiment_id,
         "error": advanced.error,
     }
+
+
+@celery_app.task(
+    bind=True,
+    name="gdsagent.advance_training_campaign_task",
+    queue=settings.agent_control_task_queue,
+)
+def advance_training_campaign_task(
+    self,
+    job_id: str,
+    execution_claim_id: str | None = None,
+    execution_owner_id: str | None = None,
+    execution_fencing_token: int | None = None,
+) -> dict[str, Any]:
+    from backend.app.services.distributed import fenced_execution
+
+    with fenced_execution(execution_claim_id, execution_owner_id, execution_fencing_token):
+        return _execute_advance_training_campaign_task(self, job_id)
 
 
 @celery_app.task(

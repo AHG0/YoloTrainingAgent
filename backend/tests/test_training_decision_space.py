@@ -109,6 +109,24 @@ def test_recovery_does_not_repair_unsafe_candidate_violation() -> None:
         )
 
 
+def test_recovery_normalizes_warmup_for_tiny_budget() -> None:
+    payload = {
+        "dataset_id": "safe_ds", "base_weights": "yolo11n.pt",
+        "epochs": 2, "imgsz": 640, "batch": 4, "lr0": 0.01,
+        "patience": 2, "warmup_epochs": 3.0, "rationale": "tiny smoke run",
+    }
+
+    normalized, evidence = validate_recoverable_decision(
+        payload,
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=4),
+        dataset_ids=["safe_ds"],
+    )
+
+    assert normalized["warmup_epochs"] == 2.0
+    assert evidence["validation"] == "passed"
+    assert evidence["normalization"]["corrections"][0]["field"] == "warmup_epochs"
+
+
 def test_recovery_does_not_use_relation_normalization_to_bypass_patience_maximum() -> None:
     with pytest.raises(ValueError, match="patience:above_maximum"):
         validate_recoverable_decision(
