@@ -44,3 +44,16 @@ yolov8*.pt
 yolo11*.pt
 # 旧版 absolute-path 修复前可能残留的目录
 runs/
+
+# Celery beat 运行时产物（不应入库）
+celerybeat-schedule.*
+
+# pytest 临时目录泄漏（-basetemp 未清理时产生）
+.pytest_basetemp*/
+
+# 本机工具环境与助手数据（不进仓库）
+.tools/
+.workbuddy/
+
+# docs 目录内容一律不入库（本地文档与资料，含面试准备材料）
+docs/

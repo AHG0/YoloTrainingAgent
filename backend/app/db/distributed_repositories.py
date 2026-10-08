@@ -1,11 +1,35 @@
 """SQL repositories for transactional outbox, leases and execution claims."""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】分布式可靠性的三块基石：事务性发件箱、租约、执行声明。
+#
+# 【1. 事务性发件箱（Transactional Outbox）—— 解决"双写不一致"】
+#   经典难题：改数据库 + 发消息到队列，两步不是原子的。
+#   先写库后发消息 → 发消息时崩了，事件丢失；
+#   先发消息后写库 → 写库失败，消费者已经动起来了。
+#   解法：把事件和业务数据写在**同一个数据库事务**里（outbox 表），
+#         再由独立的 dispatcher 读 outbox 投递到 Celery。
+#   关键实现细节：enqueue 支持传入 session ——
+#   传了就加入调用方事务（真正原子），不传就自己开一个。
+#   幂等靠 event_id 唯一约束：重复 enqueue 同一 event_id 直接返回已有记录。
+#
+# 【2. 租约（Lease）—— 解决"任务被两个 worker 同时认领"】
+#   带过期时间的排他持有。持有者需续租，崩溃后租约自然过期，
+#   任务可被他人接管，不会永久卡死。
+#
+# 【3. 执行声明（ExecutionClaim）—— 解决"同一操作被执行两次"】
+#   (aggregate_type, aggregate_id, operation) 上做幂等键。
+#   Celery 的 acks_late + 重试意味着同一个任务可能投递多次，
+#   没有这层保护就会重复烧 GPU。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import hashlib
 import json
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -33,6 +57,14 @@ def utc_now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+# 【中文】生成确定性幂等键。三个细节都是踩过坑才有：
+#   1) sort_keys=True —— 字典键顺序不同会产生不同键，必须规范化
+#   2) ensure_ascii=False + separators —— 保证同一份数据在任何机器上
+#      序列化结果完全一致（否则中文字段会让键"漂移"）
+#   3) 带 version 前缀 —— 将来改了键的构造规则可以并存过渡，
+#      不会让历史键突然失效导致重复执行
+# 返回值对 MySQL 安全（namespace 清洗为字母数字 + ._-，截断到 64 字符），
+# 避免特殊字符引发索引长度或排序规则问题。
 def stable_idempotency_key(
     namespace: str,
     *identity: object,
@@ -154,6 +186,13 @@ def _claim_domain(row: ExecutionClaimRow) -> ExecutionClaim:
     return ExecutionClaim.model_validate({column.name: getattr(row, column.name) for column in row.__table__.columns})
 
 
+# 【中文】发件箱入队。两个关键设计：
+#   1) **可加入调用方事务**：session 参数非空时复用该 session，
+#      事件与业务数据在同一事务里提交，这才是"事务性"发件箱的本意；
+#      若总是自己开事务，就无法保证原子性，退化成普通消息队列。
+#   2) **幂等**：先按 event_id 查重，已存在直接返回，
+#      依赖唯一约束兜底（捕获 IntegrityError）。
+#      这样上层重试（Celery retry）不会产生重复事件。
 class TransactionalOutboxRepository:
     def __init__(self, session_factory: Callable[[], Session]) -> None:
         self._session_factory = session_factory
@@ -310,6 +349,14 @@ class TransactionalOutboxRepository:
         )
 
 
+# 【中文】租约（分布式锁）。比普通锁多两样东西：
+#   1) **fencing_token（栅栏令牌）**：每次获取递增。
+#      用途是防御"假死持有者"——某个 worker GC 停顿后以为自己还持有锁，
+#      带着旧令牌去写，下游比对令牌就能拒绝这个迟到的写入。
+#      没有它，锁过期后旧持有者的迟到操作会污染数据。
+#   2) **TTL + 心跳**：持有者需续租；崩溃后租约自然过期，
+#      任务可被接管，不会像普通互斥锁那样永久卡死。
+# 实现上用 SELECT ... FOR UPDATE 行锁保证获取动作的原子性。
 class LeaseRepository:
     def __init__(self, session_factory: Callable[[], Session]) -> None:
         self._session_factory = session_factory
@@ -411,6 +458,13 @@ class LeaseRepository:
         )
 
 
+# 【中文】执行声明：同一个"操作"只允许真正执行一次。
+# 幂等键 = (aggregate_type, aggregate_id, operation) + 请求负载的哈希。
+# 场景：Celery 开了 acks_late，worker 崩溃后任务会被重新投递；
+# 再加 retry 机制，同一个训练任务可能被提交多次。
+# 没有这层，一次崩溃 = 多烧几小时 GPU。
+# ACTIVE_STATES 含 "recovering"：正在恢复中的声明也算活跃，
+# 防止恢复期间另一个请求插进来重复执行。
 class ExecutionClaimRepository:
     ACTIVE_STATES = ("enqueued", "running", "recovering")
 

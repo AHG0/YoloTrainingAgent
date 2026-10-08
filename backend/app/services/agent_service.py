@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import Iterator
@@ -24,6 +25,8 @@ from backend.app.models.alarm import (
 )
 from backend.app.services.agent_graph import AgentState, agent_graph
 from backend.app.services.audit_store import AuditStore
+
+_LOGGER = logging.getLogger("gdsagent.agent_service")
 
 _REGISTRY = get_model_registry()
 _AGENT_ID = _REGISTRY.config.get("agent_id", "gds_alarm_agent")
@@ -146,8 +149,8 @@ class AgentService:
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            # 审计落盘失败不应阻塞主流程，但要明显地打出来便于运维发现。
-            print(f"  !! audit persistence failed: {exc}")
+            # 审计落盘失败不应阻塞主流程，但必须留下可检索的日志供运维发现。
+            _LOGGER.warning("audit persistence failed: %s", exc)
 
     def analyze(self, alarm: Alarm, question: str) -> AgentAnalysisResponse:
         started = time.perf_counter()

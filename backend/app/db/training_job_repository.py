@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 from sqlalchemy import Integer, String, Text, create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB
@@ -47,7 +47,7 @@ class TrainingJobRow(Base):
     created_at: Mapped[str] = mapped_column(String(64))
 
     @classmethod
-    def from_domain(cls, job: TrainingJob) -> "TrainingJobRow":
+    def from_domain(cls, job: TrainingJob) -> TrainingJobRow:
         return cls(**_row_payload(job))
 
     def to_domain(self) -> TrainingJob:
@@ -113,7 +113,7 @@ class SqlAlchemyTrainingJobRepository:
         self._session_factory = session_factory
 
     @classmethod
-    def from_engine(cls, engine: Engine) -> "SqlAlchemyTrainingJobRepository":
+    def from_engine(cls, engine: Engine) -> SqlAlchemyTrainingJobRepository:
         Base.metadata.create_all(engine)
         return cls(sessionmaker(bind=engine, expire_on_commit=False))
 

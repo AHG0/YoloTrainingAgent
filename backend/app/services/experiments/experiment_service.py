@@ -1,4 +1,26 @@
 """Experiment memory, comparison, and bounded iteration policy."""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】实验记忆、基线对比与"有界迭代"策略。
+#
+# 【三件事】
+#   1) 实验记忆：把每次实验的超参、指标、失败原因沉淀下来，
+#      供后续决策参考（失败原因会被归类，同类失败不再重复踩）。
+#   2) 基线对比：best_baseline 找出同数据集血统下的历史最优，作为对比锚点。
+#   3) 有界迭代策略：validate_experiment_policy 决定"这一轮能不能跑"，
+#      是 Campaign 无限循环前的闸门。
+#
+# 【评估协议：separated_v2】
+#   三种角色严格分离：
+#     training            —— 只允许训练
+#     evaluation_role='development' —— 锁定开发验证集，用于调参期的模型选择
+#     evaluation_role='release' + blind=True —— 盲测发布集，只在最后评一次
+#   代码层保证：训练数据集与锁定 Holdout 必须是不同 DatasetVersion
+#   （唯一例外是 autolabel_snapshot 内部显式冻结且不相交的 holdout split）。
+#
+# 【并发】_EXPERIMENT_RESERVATION_LOCK 是可重入锁，
+#   保护"预算预留"这类读-改-写序列，防止并发下预算被超卖。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import hashlib
@@ -32,10 +54,6 @@ from backend.app.stores import (
 
 TUNABLE_FIELDS = ("base_weights", "epochs", "imgsz", "batch", "lr0", "patience", "device")
 _EXPERIMENT_RESERVATION_LOCK = threading.RLock()
-
-
-def _now_iso() -> str:
-    return now_iso()
 
 
 def _at_or_before(value: str, cutoff: str | None) -> bool:
@@ -90,6 +108,15 @@ def changed_hyperparameter_fields(base: TrainingHyperParams, candidate: Training
     return changed
 
 
+# 【中文】挑历史最优基线。四个过滤条件都有明确理由：
+#   1) status == succeeded           —— 失败实验没有可信指标
+#   2) metric 存在且有限             —— 排除 None / NaN / inf
+#   3) decision != "reject"          —— 被门禁否掉的不能当基线
+#   4) evidence.metric_source 一致   —— **最关键的一条**：
+#      锁定 Holdout 上的分数和训练期 val 分数不是一个口径，混着比就是自欺欺人。
+#      （训练 val 通常偏乐观，因为 early stopping 就是在它上面选的）
+#   created_before 用于冻结历史截止时间——Benchmark 公平性依赖它：
+#   Agent 不能看到"比赛开始之后"才产生的实验结果。
 def best_baseline(
     task: str,
     lineage_root: str,
@@ -115,6 +142,13 @@ def best_baseline(
     return max(eligible, key=lambda item: item.metrics[metric], default=None)
 
 
+# 【中文】失败原因归类：把 stop_reason 文本归到有限几类
+# （infrastructure / evaluation / policy / training_runtime / optimization_no_gain）。
+# 为什么值得做：LLM 和历史检索都吃不了几十种自由文本的失败原因。
+# 归成类之后，"连续 3 次都是 OOM"这种规律才浮得出来，
+# Agent 才能学会"别再加大 batch"，而不是每次都从头试错。
+# 注意匹配用的是关键词 token 而非精确匹配——失败信息来自不同层，
+# 措辞不统一，硬匹配会导致大量 unknown。
 def _failure_category(item: ExperimentRecord) -> str | None:
     reason = (item.stop_reason or "").lower()
     if item.status == "rejected" or item.decision == "reject":
@@ -132,6 +166,13 @@ def _failure_category(item: ExperimentRecord) -> str | None:
     return "unknown" if item.status == "failed" or reason else None
 
 
+# 【中文】构造喂给 LLM 的实验记忆快照。
+# 两个"bounded"（有界）设计，都是为了控制 prompt 体积和小模型注意力：
+#   1) limit 限制条数（默认 10）
+#   2) **只取 exact task + data-lineage 匹配**的历史
+# 第 2 条不只是性能考虑，更是正确性考虑：
+# 不同数据集血统上的分数没有可比性，拿 A 数据集的经验指导 B 数据集的调参
+# 会产生误导。宁可记忆少一点，也不能脏一点。
 def experiment_memory_snapshot(
     task: str,
     lineage_root: str,
@@ -375,6 +416,18 @@ def _consumes_experiment_budget(item: ExperimentRecord) -> bool:
     return False
 
 
+# 【中文】本轮实验的"准入闸门"，也是防泄漏最集中的地方。
+# 五道检查（任一不过就不允许跑这一轮）：
+#   1) 训练集与锁定 Holdout 必须是不同的 DatasetVersion
+#      （例外：autolabel_snapshot 内部显式冻结且不相交的 split）
+#   2) Holdout 的 task 必须与请求一致
+#   3) Holdout 必须已锁定（is_holdout_locked），否则数据集随时可变，
+#      两次评估的分数根本不可比
+#   4) separated 模式下对"训练集/开发集 vs 发布集"做内容哈希级泄漏检查，
+#      blocking 即拒绝
+#   5) 预算校验（由调用方配合 _EXPERIMENT_RESERVATION_LOCK 保证原子）
+# 为什么"锁定"这么重要：未锁定的验证集一旦被后续标注更新，
+# 历史实验的分数就全部失去可比性，整个实验记忆变成垃圾数据。
 def validate_experiment_policy(
     request: TrainingAgentRequest,
     dataset: DatasetVersion,
@@ -726,7 +779,7 @@ def complete_experiment(
             record.evidence["baseline_comparison_skipped"] = (
                 f"指标来源或独立验证集不可比较：baseline_source={baseline_source}"
             )
-    record.updated_at = _now_iso()
+    record.updated_at = now_iso()
     saved = experiment_store.upsert(record)
     sync_campaign_state(record.campaign_id)
     return saved
@@ -789,7 +842,7 @@ def sync_campaign_state(campaign_id: str) -> CampaignState | None:
         best_metric=best.metrics.get(first.budget.primary_metric) if best else None,
         last_experiment_id=experiments[-1].experiment_id,
         created_at=previous.created_at if previous else first.created_at,
-        updated_at=_now_iso(),
+        updated_at=now_iso(),
     )
     has_active = any(
         item.status in {"planned", "running", "evaluating"} for item in experiments

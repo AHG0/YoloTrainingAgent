@@ -12,10 +12,6 @@ from backend.app.models.experiment import ExperimentBudget
 from backend.app.models.training import TrainingHyperParams
 
 
-def _now_iso() -> str:
-    return now_iso()
-
-
 def _new_campaign_id() -> str:
     return f"campaign_{uuid.uuid4().hex[:12]}"
 
@@ -115,5 +111,5 @@ class TrainingAgentRun(BaseModel):
     runtime_version: HarnessVersion | None = None
     decision_context: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
-    created_at: str = Field(default_factory=_now_iso)
-    updated_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)

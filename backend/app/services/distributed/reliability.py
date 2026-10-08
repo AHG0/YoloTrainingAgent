@@ -1,8 +1,8 @@
 """Transport-neutral dispatch and orphan recovery orchestration."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from backend.app.db.distributed_repositories import DistributedRepositories, utc_now_ms
 from backend.app.models.distributed_execution import ExecutionClaim, OutboxEvent

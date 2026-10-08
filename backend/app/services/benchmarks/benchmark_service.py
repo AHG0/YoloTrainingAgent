@@ -1,19 +1,45 @@
 """Persistent, fair comparison of Agent, fixed and Optuna-TPE strategies."""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】配对多种子 Benchmark —— 回答"Agent 到底比 baseline 强吗"。
+#
+# 【为什么需要它】
+#   单次实验跑出的 mAP 提升说明不了任何问题：换一个随机种子，结论可能翻转。
+#   这个模块把所有对比都设计成**配对（paired）**的：
+#     agent / fixed / optuna_tpe 三种策略 × 同一批种子 × 同数据 × 同预算，
+#   比较的是"同一个种子下 Agent 减 baseline 的差值"，而不是两组独立均值。
+#   配对能抵消数据集难度带来的方差，用更少的实验拿到更强的证据。
+#
+# 【三条公平性不变量（README 承诺，改动前务必确认）】
+#   1) 同一时刻最多只有一个真实训练 Trial 在跑（GPU 串行，见 _benchmark_lock）
+#   2) 历史实验截止时间在创建时冻结：history_cutoff_at = benchmark.created_at。
+#      Agent 读不到"同场其他策略"的结果，否则等于开卷考试。
+#   3) 配对种子数不足 minimum_evidence_seeds 时，只报
+#      "insufficient_paired_seeds"（证据不足），**不发布、不禁用按钮之外的
+#      任何结论输出**——不把偶然提升包装成优势。
+#
+# 【统计方法选型（为什么不用 z 检验）】
+#   Benchmark 臂样本量很小（通常个位数种子），正态近似会严重高估置信度，
+#   因此置信区间走 **Student-t**（_T_975 是硬编码的 t 临界值表）；
+#   效应量用 **小样本校正的 Hedges g**；
+#   稳健性用 **双侧精确符号检验**（不对分布做假设）；
+#   多重比较用 **Bonferroni** 校正。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+from collections.abc import Callable
 from pathlib import Path
 from statistics import mean, pstdev, stdev
-from typing import Callable
 
 from filelock import FileLock
 
 from backend.app.core.config import PROJECT_ROOT
 from backend.app.core.time import now_iso
 from backend.app.models.benchmark import BenchmarkRequest, BenchmarkRun, BenchmarkTrial
-from backend.app.models.experiment import ExperimentBudget
+from backend.app.models.experiment import ExperimentBudget, ExperimentRecord
 from backend.app.models.training import TrainingHyperParams
 from backend.app.models.training_agent import TrainingAgentConstraints, TrainingAgentRequest, TrainingAgentRun
 from backend.app.services.agents.training_agent import run_training_agent
@@ -66,6 +92,11 @@ def _confidence_interval(values: list[float], *, bounded_metric: bool = False) -
     }
 
 
+# 【中文】双侧精确符号检验的 p 值。
+# 选它做稳健性检验的原因：符号检验**不对数据分布做任何假设**，
+# 只看"赢了几局、输了几局"。种子数本来就少，任何依赖正态性/
+# 方差齐性的检验都不可信；符号检验给出的结论最保守，
+# 正好用来交叉验证 t 检验的置信区间是否稳健。
 def _two_sided_sign_test_p_value(wins: int, losses: int) -> float | None:
     """Exact paired sign-test sensitivity check without a SciPy dependency."""
     sample_size = wins + losses
@@ -124,6 +155,14 @@ def _release_metrics(result: object) -> dict[str, float]:
     return metrics
 
 
+# 【中文】创建 Benchmark。入口处四道闸门，全部是"不合规就不让建"：
+#   1) 训练/开发验证/发布盲测三个数据集必须齐全且 task 一致
+#   2) 开发集必须 evaluation_role='development' 且已锁定
+#   3) 发布集必须 evaluation_role='release' + 已锁定 + blind=True
+#      （少一个 blind 就不算盲测，Benchmark 结论会失去意义）
+#   4) 对训练集/开发集 vs 发布集做内容哈希级泄漏检查，blocking 即拒绝
+# 最后在 summary 里固化 fairness_contract：把"公平性契约"写进数据里，
+# 让每一份 Benchmark 结果都自带可核对的实验设计说明。
 def create_benchmark(request: BenchmarkRequest) -> BenchmarkRun:
     training = dataset_version_store.get(request.dataset_id)
     development = dataset_version_store.get(request.development_dataset_id)
@@ -291,6 +330,15 @@ def _optuna_candidate(benchmark: BenchmarkRun, seed: int) -> TrainingHyperParams
     )
 
 
+def _campaign_experiment_filter(campaign_id: str) -> Callable[[ExperimentRecord], bool]:
+    """Bind the campaign id outside the loop so predicates never see stale values."""
+
+    def _matches(item: ExperimentRecord) -> bool:
+        return item.campaign_id == campaign_id
+
+    return _matches
+
+
 def _refresh_trials(benchmark: BenchmarkRun) -> None:
     primary = benchmark.request.primary_metric
     for trial in benchmark.trials:
@@ -310,7 +358,7 @@ def _refresh_trials(benchmark: BenchmarkRun) -> None:
             continue
         campaign_id = run.request.campaign_id
         experiments = sorted(
-            experiment_store.list(lambda item: item.campaign_id == campaign_id),
+            experiment_store.list(_campaign_experiment_filter(campaign_id)),
             key=lambda item: item.round_index,
         )
         if not experiments and run.experiment_id:
@@ -387,6 +435,15 @@ def _refresh_trials(benchmark: BenchmarkRun) -> None:
             trial.status = "running" if any(item.job_id for item in runs) else "submitted"
 
 
+# 【中文】统计证据状态机 —— 本项目"诚实负结果"纪律的落点。
+# 四种状态，宁可承认不足，也不给出站不住的结论：
+#   incomplete                —— 还有 Trial 没终态，数据不全
+#   agent_only                —— 没有对照策略，无从比较（只能展示，不能宣称优势）
+#   insufficient_paired_seeds —— 配对种子数不足阈值，明确报"证据不足"
+#   decision_ready            —— 配对充分，可以形成发布级证据
+# 关键：release_gate_eligible 与 evidence_status 是两回事。
+# 证据不足时发布按钮禁用（除非显式关闭 require_paired_evidence_for_release），
+# 但报告里照样如实写出"样本不足"，让用户知道自己看到的是什么。
 def _summary(benchmark: BenchmarkRun) -> dict:
     by_strategy: dict[str, dict] = {}
     for strategy in benchmark.request.strategies:
@@ -616,6 +673,12 @@ def _summary(benchmark: BenchmarkRun) -> dict:
     }
 
 
+# 【中文】推进 Benchmark：逐个 Trial 轮转执行。
+# 公平性关键：**同一时刻只允许一个 active Trial**（submitted/running）。
+# 只有当前 Trial 终态后才启动下一个，保证三种策略在完全相同的硬件条件下
+# 跑——若允许并行，先跑的会独占显存、后跑的被挤占，对比立刻失真。
+# 另外 GPU 小时预算触顶时，剩余 pending Trial 直接置为 budget_exhausted，
+# 而不是硬着头皮跑超预算（账单和实验纪律都要守）。
 def advance_benchmark(
     benchmark_id: str,
     *,
@@ -772,6 +835,13 @@ def fail_release_evaluation(
         return benchmark_store.upsert(benchmark)
 
 
+# 【中文】在盲测发布集上评估"冻结出来的冠军"，整个项目**只允许跑一次**。
+# 为什么只能一次：发布集一旦被用来反复挑选模型，它就退化成了验证集，
+# "盲"就没了，泛化结论也就不成立。
+# 三重幂等保护：
+#   1) 文件锁 _benchmark_lock 防并发
+#   2) task_id 不匹配直接返回（不是自己的任务别动）
+#   3) 状态已是 succeeded/rejected 直接返回（已评过就不再评）
 def evaluate_benchmark_release(
     benchmark_id: str,
     *,

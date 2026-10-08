@@ -14,10 +14,6 @@ from pydantic import BaseModel, Field
 from backend.app.core.time import now_iso
 
 
-def _now_iso() -> str:
-    return now_iso()
-
-
 class TrainingConfig(BaseModel):
     dataset_version: str
     dataset_size: int = 0
@@ -41,7 +37,7 @@ class EvalMetric(BaseModel):
     image_level_fp_rate: float | None = None
     rps: float | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
-    evaluated_at: str = Field(default_factory=_now_iso)
+    evaluated_at: str = Field(default_factory=now_iso)
 
 
 class ModelVersion(BaseModel):
@@ -50,7 +46,7 @@ class ModelVersion(BaseModel):
     task: Literal["person_detect", "water_leak", "sleep", "fall", "ppe", "custom"] = "person_detect"
     stage: Literal["dev", "staging", "production", "archived"] = "dev"
     training_config: TrainingConfig
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
     parent_version_id: str | None = None
     description: str = ""
 
@@ -74,7 +70,7 @@ class ErrorCase(BaseModel):
     cluster_id: str | None = None
     cluster_label: str | None = None
     tags: list[str] = Field(default_factory=list)
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
 
 
 # ---------- Agent 输出契约 ----------
@@ -128,4 +124,4 @@ class ModelEvalReport(BaseModel):
     deployment_decision: Literal["allow", "reject", "needs_review"] | None = None
     gate_reasons: list[str] = Field(default_factory=list)
     audit: dict[str, Any] = Field(default_factory=dict)
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)

@@ -5,10 +5,6 @@ from pydantic import BaseModel, Field
 from backend.app.core.time import now_iso
 
 
-def _now_iso() -> str:
-    return now_iso()
-
-
 class ModelPrediction(BaseModel):
     label: str
     confidence: float
@@ -40,4 +36,4 @@ class ActiveSamplerRun(BaseModel):
     recommendations: list[SampleRecommendation] = Field(default_factory=list)
     created_review_ids: list[str] = Field(default_factory=list)
     input_count: int = 0
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)

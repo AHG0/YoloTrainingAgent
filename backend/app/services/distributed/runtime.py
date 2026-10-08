@@ -4,9 +4,10 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import lru_cache
-from typing import Any, Iterator
+from typing import Any
 
 from backend.app.core.config import settings
 from backend.app.db.distributed_repositories import (

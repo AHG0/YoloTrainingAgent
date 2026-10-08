@@ -12,10 +12,6 @@ from pydantic import BaseModel, Field, model_validator
 from backend.app.core.time import now_iso
 
 
-def _now_iso() -> str:
-    return now_iso()
-
-
 class DatasetSplit(BaseModel):
     """train / val / holdout 三段切分。
 
@@ -28,7 +24,7 @@ class DatasetSplit(BaseModel):
     holdout_sample_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def validate_disjoint_splits(self) -> "DatasetSplit":
+    def validate_disjoint_splits(self) -> DatasetSplit:
         groups = {
             "train": self.train_sample_ids,
             "val": self.val_sample_ids,
@@ -74,10 +70,10 @@ class DatasetVersion(BaseModel):
     split: DatasetSplit = Field(default_factory=DatasetSplit)
     is_holdout_locked: bool = False
     notes: str = ""
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
 
     @model_validator(mode="after")
-    def validate_version_semantics(self) -> "DatasetVersion":
+    def validate_version_semantics(self) -> DatasetVersion:
         if self.parent_dataset_id == self.dataset_id:
             raise ValueError("parent_dataset_id cannot reference the dataset itself")
         if self.purpose == "holdout" and not self.is_holdout_locked:
@@ -107,7 +103,7 @@ class DatasetLeakageReport(BaseModel):
     overlapping_paths: list[str] = Field(default_factory=list)
     overlapping_content_hashes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
 
     @property
     def blocking(self) -> bool:

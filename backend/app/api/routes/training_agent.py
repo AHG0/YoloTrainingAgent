@@ -1,5 +1,6 @@
 """Autonomous YOLO training agent routes."""
 import json
+import logging
 import time
 import uuid
 
@@ -29,6 +30,8 @@ from backend.app.stores import (
     experiment_store,
     training_agent_run_store,
 )
+
+_LOGGER = logging.getLogger("gdsagent.api.training_agent")
 
 router = APIRouter(prefix="/training-agent", tags=["training-agent"])
 
@@ -129,8 +132,10 @@ def evaluate_training_benchmark_release(benchmark_id: str) -> BenchmarkRun:
                 f"failed to enqueue release evaluation: {exc}",
                 task_id=task_id,
             )
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning(
+                "failed to persist release-evaluation failure for benchmark %s", benchmark_id, exc_info=True
+            )
         raise HTTPException(status_code=503, detail=f"failed to enqueue release evaluation: {exc}") from exc
 
 
@@ -337,4 +342,4 @@ def get_training_agent_run(run_id: str, refresh: bool = True) -> TrainingAgentRu
             raise ValueError(f"training agent run not found: {run_id}")
         return run
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

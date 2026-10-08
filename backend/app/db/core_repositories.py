@@ -4,10 +4,35 @@ These repositories are selected by ``backend.app.stores`` when the configured
 backend is SQLAlchemy/MySQL. They keep queryable columns beside a lossless JSON
 payload and implement the same service-facing contract as the JSON stores.
 """
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】核心事实库（MySQL 8.4）的 SQLAlchemy 适配层。
+#
+# 【为什么要做 JSON → MySQL 迁移】
+#   单机 JSON 文件便于开发期审计（人可以直接翻文件），但撑不住生产：
+#   多副本部署下文件各自为政、并发写会互相覆盖、也没有事务保证。
+#   迁移到事务型事实库后，"实验记录""训练任务""审计事件"才真正可靠。
+#
+# 【表结构设计：可查询列 + 无损 JSON 负载】
+#   每张表都留若干 indexed_payload 列（状态、任务名、时间戳等常用查询维度），
+#   同时把完整领域对象以 JSON 存进 payload 列。
+#   好处：常用查询走索引，不必解析 JSON；
+#        领域模型演进（加字段）不需要改写表结构，JSON 天然向后兼容。
+#
+# 【为什么不运行时自动建表】
+#   schema 由 Alembic 统一管理，DATABASE_AUTO_CREATE_SCHEMA 默认关闭。
+#   若允许运行时建表，迁移版本会和实际 schema 悄悄漂移，
+#   等到加索引/改列时才发现对不上就晚了。CI 里有 alembic check 专门拦这个。
+#
+# 【审计是内建的】
+#   upsert 时自动写一条 _mutation_audit_row —— 创建/更新都被记录，
+#   不依赖调用方自觉。谁在什么时候改了什么，永远可查。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Generic, TypeVar
+from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -221,6 +246,13 @@ T = TypeVar("T", bound=BaseModel)
 R = TypeVar("R")
 
 
+# 【中文】泛型 JSON 仓储：所有核心表的共同基类。
+# 设计要点是"一份数据两种用法"：
+#   - indexed_payload(item) 抽出常用查询维度 → 独立列，建索引，供 SQL 查询
+#   - 完整 payload → JSON 列，保证领域对象无损往返（model_dump / model_validate）
+# 这样既能写 SQL 做聚合筛选，又不必为每个新字段改表结构。
+# upsert 语义：存在即更新、不存在即插入，并**自动写审计行**——
+# 审计不由调用方触发，而是仓储内建，避免有人忘记记录。
 class SqlAlchemyJsonRepository(Generic[T, R]):
     """Compatibility repository backed by a lossless JSON domain snapshot."""
 
@@ -274,7 +306,7 @@ class SqlAlchemyJsonRepository(Generic[T, R]):
         if created_at is None:
             created_at = getattr(self.row_cls, "started_at", None)
         if created_at is None:
-            created_at = getattr(self.row_cls, "updated_at")
+            created_at = self.row_cls.updated_at
         with self._session_factory() as session:
             rows = session.scalars(select(self.row_cls).order_by(created_at.desc()).limit(limit)).all()
             return [self.model_cls.model_validate(row.payload) for row in rows]

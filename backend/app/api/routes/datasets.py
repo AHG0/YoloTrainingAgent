@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from backend.app.core.config import PROJECT_ROOT, settings
 from backend.app.models.dataset import DatasetLeakageReport, DatasetSplit, DatasetVersion
 from backend.app.services.datasets import (
+    BlindHoldoutExportDenied,
     ExternalYoloDatasetRequest,
     SnapshotRequest,
     export_dataset,
@@ -81,7 +82,7 @@ def snapshot(payload: SnapshotPayload) -> DatasetVersion:
             )
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/external-yolo", response_model=DatasetVersion)
@@ -103,7 +104,7 @@ def register_external_yolo(payload: ExternalYoloPayload) -> DatasetVersion:
         )
         return _public_dataset(dataset)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("", response_model=list[DatasetVersion])
@@ -165,10 +166,13 @@ def _export_response(dataset_id: str, payload: ExportPayload | None = None) -> d
             dataset_id,
             export_root=export_root,
         )
+    except BlindHoldoutExportDenied as exc:
+        # 盲测集导出是越权而非参数错误，用 403 与 400 区分，便于审计告警。
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         detail = str(exc)
         status_code = 404 if "not found" in detail else 400
-        raise HTTPException(status_code=status_code, detail=detail)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     return {
         "dataset_id": result.dataset_id,
         "export_root": result.export_root,

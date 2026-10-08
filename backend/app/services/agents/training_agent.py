@@ -1,13 +1,44 @@
 """Policy-constrained agent that plans, launches, and reviews YOLO training."""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】自主 YOLO 训练 Agent 的决策中枢 —— 受策略约束，不是自由 Agent。
+#
+# 【核心设计契约：LLM 只负责"决策"，后端负责"边界"】
+#   LLM 不能生成任意 shell 命令，也不能直接把超参写库。它只能通过一套受限
+#   工具协议表达意图：
+#     1) 四个"发现工具"（只读，且必须留下调用记录）：
+#        list_dataset_versions / inspect_training_runtime /
+#        list_training_history / inspect_dataset_quality
+#     2) 一个"最终动作"：
+#        finalize_training_plan —— plan 模式，只出方案不落地
+#        submit_yolo_training   —— execute 模式，真实提交 GPU 训练
+#   所有工具参数先过 training_decision_space 校验：类型、上下界、倍数约束
+#   （imgsz 必须是 32 的倍数）、关联规则（patience ≤ epochs）、权重白名单、
+#   用户预算上限。未知字段与越界值在提交训练之前就被拒绝。
+#
+# 【三条执行链路】
+#   build_training_plan()   —— 纯确定性方案，不调 LLM
+#   run_training_decision() —— 只决策不落地，不建实验、不占 GPU
+#   run_training_agent()    —— 完整链路：建实验 → 提交 GPU → 复盘 → 决策
+#
+# 【关键不变量（改动前务必确认）】
+#   - 复盘失败绝不能把已成功的真实训练任务改成 failed
+#     （见 _review_training_result_safely，降级只降级"文字"，不降级"事实"）
+#   - keep/reject 只看锁定 Holdout 指标，训练期 val 指标仅作诊断
+#   - 盲测发布集（blind=True）的路径与样本 ID 不进入 LLM 上下文
+#
+# 【三级降级策略】协议纠正重试 → 确定性指标分析兜底 → 立即失败停止
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import json
 import math
 import time
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from filelock import FileLock
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -54,10 +85,6 @@ from backend.app.stores import (
     training_agent_run_store,
     training_job_store,
 )
-
-
-def _now_iso() -> str:
-    return now_iso()
 
 
 def _history_for_request(request: TrainingAgentRequest, dataset: DatasetVersion) -> dict[str, Any]:
@@ -129,6 +156,10 @@ def _response_text(response: Any) -> str:
     return str(content or "").strip()
 
 
+# 【中文】Ollama 本地模型经常不返回结构化 tool_calls，而是把 JSON 直接写进
+# 消息正文（还会带 <think> 段和 ```json 围栏）。这里做"协议降级恢复"：
+# 从正文里把工具调用意图抠出来，尽力挽救一轮对话，避免整次规划直接失败。
+# 这是三级降级策略里的第一级——能救回来就不算失败。
 def _recover_tool_calls_from_text(content: str, *, final_action: str | None = None) -> list[dict[str, Any]]:
     """Recover tool calls when an Ollama model serializes them into message content."""
     if not content:
@@ -155,6 +186,10 @@ def _recover_tool_calls_from_text(content: str, *, final_action: str | None = No
     return recovered
 
 
+# 【中文】历史实验记录不能原样喂给 LLM。决策空间会随版本变化（例如某个权重
+# 被移出白名单、epochs 上限被调低），旧配置放到今天可能是非法的。这里先把
+# 历史 item 重放一遍当前校验，过滤掉"当年合法、现在不合法"的配置，
+# 避免 LLM 模仿一个今天已经提交不出去的方案。
 def _history_item_is_policy_compatible(item: Any, request: TrainingAgentRequest) -> bool:
     if not isinstance(item, dict) or not isinstance(item.get("hyper_params"), dict):
         return False
@@ -180,6 +215,11 @@ def _history_item_is_policy_compatible(item: Any, request: TrainingAgentRequest)
     return True
 
 
+# 【中文】构造喂给 LLM 的 Campaign（多轮自主实验）证据。
+# 关键取舍：只保留最近 8 轮（rounds[-8:]）。原因有二——一是控制 prompt 体积，
+# 二是小模型在长上下文里会"失焦"，给太多历史反而降低决策质量。
+# 注意这里只给"已发生的客观事实"（超参、指标、轮次），不给主观建议，
+# 避免 LLM 自我强化上轮的错误判断。
 def _campaign_exploration_context(request: TrainingAgentRequest) -> dict[str, Any]:
     """Return bounded, live Campaign evidence for the next LLM decision."""
     if not request.campaign_id:
@@ -838,6 +878,10 @@ def _compact_final_contract(request: TrainingAgentRequest) -> dict[str, Any]:
     }
 
 
+# 【中文】工具执行失败时抛出的终态异常。
+# 设计要点：它必须携带"到目前为止已经产生的审计记录"（records）。
+# 原因是 Agent 失败时不能丢弃证据——决策过程本身要可追溯，
+# 调用方拿到异常后要把这些 ToolCallRecord 一并落库，而不是只记一句 error。
 class TrainingToolExecutionError(RuntimeError):
     """A terminal tool failure carrying the audit records collected so far."""
 
@@ -846,6 +890,10 @@ class TrainingToolExecutionError(RuntimeError):
         self.records = list(records)
 
 
+# 【中文】数据集"能否用于训练"的硬门槛检查，是防泄漏的第一道实体闸门。
+# 注意第一条：purpose == "holdout" 直接判不可用。锁定 Holdout 无论以什么
+# 身份出现（显式指定、候选排序命中）都不允许进训练集，这是 separated_v2
+# 协议在代码层的落地，不依赖 LLM 自觉。
 def _dataset_usable(dataset: DatasetVersion) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     if dataset.purpose == "holdout":
@@ -862,6 +910,13 @@ def _dataset_usable(dataset: DatasetVersion) -> tuple[bool, list[str]]:
     return not reasons, reasons
 
 
+# 【中文】数据集选择的"确定性基线"路径（不经过 LLM）。
+# 两条分支：
+#   1) 显式指定 dataset_id —— 直接校验可用性，不打分（用户指定优先）
+#   2) 未指定 —— 按规则打分排序，样本量取 log 缩放（避免大集一味碾压小集），
+#      对"有稳定评估切分 / 外部 YOLO 布局 / 有 data.yaml"的集加权。
+# 打分是启发式的，目的是给出一个可解释的默认起点，不是最优解；
+# 真正的调优交给 LLM 或 Campaign 多轮搜索。
 def select_dataset(task: str, requested_id: str | None = None) -> tuple[DatasetDecision, list[ToolCallRecord]]:
     candidates = dataset_version_store.list()
     calls = [_record("list_datasets", {"task": task}, f"found {len(candidates)} dataset versions")]
@@ -908,6 +963,10 @@ def select_dataset(task: str, requested_id: str | None = None) -> tuple[DatasetD
     ), calls
 
 
+# 【中文】启发式超参基线：按样本量分档给 epochs/batch/patience，
+# 再统一被"约束取小"压一遍（constraints + experiment_budget 双重上限）。
+# 关键点：所有分档值都必须再过一次 min()，因为用户预算是硬边界——
+# 启发式给 100 轮、用户只允许 20 轮时，必须听用户的。
 def choose_hyper_params(dataset: DatasetVersion, request: TrainingAgentRequest) -> tuple[TrainingHyperParams, ToolCallRecord]:
     runtime = runtime_snapshot()
     cuda_available = bool(runtime.get("cuda_available"))
@@ -961,7 +1020,7 @@ class _LLMTrainingProposal(BaseModel):
     rationale: str = Field(min_length=1, max_length=240)
 
     @model_validator(mode="after")
-    def require_chinese_rationale(self) -> "_LLMTrainingProposal":
+    def require_chinese_rationale(self) -> _LLMTrainingProposal:
         if not _contains_chinese(self.rationale):
             raise ValueError("rationale 必须使用中文")
         return self
@@ -992,7 +1051,7 @@ class _LLMTrainingReview(BaseModel):
     ready_for_review: bool = False
 
     @model_validator(mode="after")
-    def require_chinese_review(self) -> "_LLMTrainingReview":
+    def require_chinese_review(self) -> _LLMTrainingReview:
         fields = [self.headline, *self.strengths, *self.risks, *self.next_actions]
         if any(text.strip() and not _contains_chinese(text) for text in fields):
             raise ValueError("headline、strengths、risks 和 next_actions 必须全部使用中文")
@@ -1114,6 +1173,11 @@ def _llm_refine_plan(
     return dataset, hp, call, invocation.model_name, proposal.rationale, trace
 
 
+# 【中文】构造训练方案的主入口（plan 模式 / 确定性模式共用）。
+# 流程：选数据集 → 生成启发式超参基线 → （可选）用 LLM 精修 → 校验 → 返回。
+# 注意 LLM 精修是"在基线上改"，不是从零生成——这样即使 LLM 完全不工作，
+# 系统依然有一个合法可用的方案输出。这是"LLM 负责决策、后端负责边界"
+# 最直接的体现：LLM 的输出必须落在后端已经铺好的合法区间内。
 def build_training_plan(
     request: TrainingAgentRequest,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -1234,6 +1298,9 @@ _METRIC_ALIASES = {
 }
 
 
+# 【中文】指标别名归一化。Ultralytics 的 results.csv 列名在不同版本会变
+# （如 metrics/mAP50(B) vs metrics/mAP50-95(B)），这里统一收敛到内部口径。
+# 顺带在 precision/recall 都齐全时补算 F1——下游门禁和分析都依赖这个口径。
 def _normalize_metrics(raw: dict[str, float]) -> dict[str, float]:
     normalized: dict[str, float] = {}
     for target, aliases in _METRIC_ALIASES.items():
@@ -1249,6 +1316,11 @@ def _normalize_metrics(raw: dict[str, float]) -> dict[str, float]:
     return normalized
 
 
+# 【中文】确定性复盘：三级降级里的"第二级兜底"。
+# 当 LLM 复盘协议失败（模型不调工具、输出非法 JSON、超时）时，就用这套
+# 基于硬阈值的规则分析顶上，保证用户仍能拿到一份可读的复盘结论。
+# 设计红线：它只读 job 状态与指标，**绝不回写** job.status。
+# 也就是说，复盘降级只能降级"文字质量"，不能把已成功的训练说成失败。
 def analyze_training_job(job: TrainingJob) -> TrainingResultAnalysis:
     job = reconcile_job(job)
     metrics = _normalize_metrics(job.result_metrics)
@@ -1448,6 +1520,12 @@ def _planner_tool_call_mode(llm: Any) -> str:
     return mode
 
 
+# 【中文】工具协议 A：JSON 契约模式（单次推理）。
+# 适用于不支持原生 Tool Calling 的小模型（如 qwen3:4b）：不玩多轮工具循环，
+# 而是让模型一次性返回完整 JSON 决策。发现阶段仍由**后端受控执行**
+# （controlled_discovery=True，四个发现工具由代码跑，不由模型跑），
+# 只有最终决策交给模型。这样即使模型能力弱，也不会出现"漏调发现工具
+# 就瞎猜参数"的情况——发现是强制的，不是可选的。
 def _run_json_contract_training_tools(
     request: TrainingAgentRequest,
     llm: Any,
@@ -1857,7 +1935,9 @@ def _run_native_training_tools(
                         discovery_context = _compact_discovery_context(discovery_results, request=request)
                         recovery_validation: dict[str, Any] = {}
 
-                        def validate_recovery(value: Any) -> None:
+                        def validate_recovery(
+                            value: Any, _evidence: dict[str, Any] = recovery_validation
+                        ) -> None:
                             proposal = _LLMTrainingProposal.model_validate(value)
                             normalized, evidence = validate_recoverable_decision(
                                 proposal.model_dump(mode="json"),
@@ -1868,8 +1948,10 @@ def _run_native_training_tools(
                             # the subsequently executed tool receives only the validated form.
                             value.clear()
                             value.update(normalized)
-                            recovery_validation.clear()
-                            recovery_validation.update(evidence)
+                            # Bind the current turn's dict explicitly: this closure must
+                            # never observe a later loop iteration's recovery_validation.
+                            _evidence.clear()
+                            _evidence.update(evidence)
 
                         system_prompt = "/no_think\nYou are selecting one bounded YOLO experiment. Return only the flat training-configuration object required by the supplied JSON Schema. Never copy the evidence wrapper and never add commentary. The rationale field must be written in Chinese."
                         human_prompt = (
@@ -2127,6 +2209,10 @@ def _run_native_training_tools(
     raise RuntimeError("training agent exceeded the maximum tool-calling turns")
 
 
+# 【中文】只做决策、不落地的执行路径（干跑）。
+# 关键手法：注入 no_submission 作为提交函数——一旦代码试图真的提交训练，
+# 立刻抛错。用"注入即禁"而不是靠 if 判断分支，保证这条路不可能意外烧 GPU。
+# 用途：给前端做方案预览、给 Harness 做回放、给测试做无副作用验证。
 def run_training_decision(
     request: TrainingAgentRequest,
     *,
@@ -2154,6 +2240,14 @@ def run_training_decision(
     }
 
 
+# 【中文】LLM 复盘：先调 inspect_training_result 读证据，再调
+# finalize_training_analysis 出结论。
+# 系统提示里最关键的一条硬约束（中英文原文都写了）：
+#   "Never recommend production promotion unless locked-holdout evidence
+#    exists and the experiment gate kept it."
+# 即：没有锁定 Holdout 证据、或实验门禁没放行，模型就不许建议上线。
+# 这是把"门禁权力"留在后端、只让模型做"解释"的典型做法——
+# 模型可以分析，但不能推翻门禁结论。
 def _review_training_result_with_tools(
     job: TrainingJob,
     experiment: Any | None = None,
@@ -2462,6 +2556,12 @@ def _review_training_result_with_tools(
     raise RuntimeError("result reviewer exceeded the maximum tool-calling turns")
 
 
+# 【中文】复盘的"安全网"，三级降级策略的核心实现。
+# 不变量（本项目最重要的一条）：**复盘失败绝不能把已成功的训练改成失败**。
+# 训练是真金白银跑了几小时 GPU 的事实；复盘只是对事实的文字解释。
+# 解释层出问题（模型挂了、协议不合规），只能降级解释，不能篡改事实。
+# 因此这里捕获所有异常后走确定性分析，并明确记录 skipped + fallback 原因，
+# 让审计日志能看出"这轮复盘是兜底产物"。
 def _review_training_result_safely(
     job: TrainingJob,
     *,
@@ -2558,6 +2658,13 @@ def _finalize_experiment_analysis(
     )
 
 
+# 【中文】Agent 完整主入口：建实验 → 调 LLM 规划 → 提交 GPU → 复盘 → 决策。
+# 值得注意的可靠性设计（见下方注释）：**在调用 LLM 之前先把 Run 落库**。
+# LLM 规划可能耗时几十秒甚至更久，若此时 API 进程退出，
+# 已经落库的 planning 状态 Run 仍可被运维看到和对账；
+# 否则这次请求就彻底消失、无人知晓。
+# 另外 run_id 已存在且非 planning 时直接返回原对象——幂等，
+# 防止 Celery 重复投递导致重复训练（重跑一次要烧几小时 GPU）。
 def run_training_agent(
     request: TrainingAgentRequest,
     *,
@@ -2576,7 +2683,7 @@ def run_training_agent(
         status="planning",
         request=request,
         planning_task_id=existing.planning_task_id if existing else None,
-        created_at=existing.created_at if existing else _now_iso(),
+        created_at=existing.created_at if existing else now_iso(),
         runtime_version=current_agent_version(),
         decision_context={"builder_version": current_agent_version().context_builder_version, "invocations": []},
     )
@@ -2591,7 +2698,7 @@ def run_training_agent(
             try:
                 def capture_context(snapshot: dict[str, Any]) -> None:
                     run.decision_context.setdefault("invocations", []).append(snapshot)
-                    run.updated_at = _now_iso()
+                    run.updated_at = now_iso()
                     training_agent_run_store.upsert(run)
 
                 plan, submitted_job, calls = _run_native_training_tools(
@@ -2710,24 +2817,24 @@ def run_training_agent(
                         "holdout_evaluation_status": "pending",
                         "training_metrics": run.analysis.normalized_metrics,
                     }
-                    experiment.updated_at = _now_iso()
+                    experiment.updated_at = now_iso()
                     experiment_store.upsert(experiment)
                     run.status = "submitted"
                 else:
                     complete_experiment(experiment, job, run.analysis.normalized_metrics)
                     run.status = "completed" if job.status == "succeeded" else "failed"
-        run.updated_at = _now_iso()
+        run.updated_at = now_iso()
     except Exception as exc:
         if experiment is not None and experiment.job_id is None and experiment.status == "planned":
             experiment.status = "rejected"
             experiment.decision = "stop"
             experiment.stop_reason = f"submission did not start: {exc.__class__.__name__}: {exc}"
-            experiment.updated_at = _now_iso()
+            experiment.updated_at = now_iso()
             experiment_store.upsert(experiment)
         run.status = "failed"
         run.error = f"{exc.__class__.__name__}: {exc}"
         run.tool_calls.append(ToolCallRecord(tool="training_agent", outcome="failed", summary=run.error))
-        run.updated_at = _now_iso()
+        run.updated_at = now_iso()
     training_agent_run_store.upsert(run)
     return run
 
@@ -2752,6 +2859,15 @@ def _holdout_metric_dict(result: Any) -> dict[str, float]:
     return metrics
 
 
+# 【中文】Campaign（多轮自主实验）的预算停止判据。
+# 三重闸门，任一触达即停：
+#   1) 轮次预算：round_index >= max_rounds
+#   2) epoch 预算：已消耗 epochs 累计 >= max_total_epochs
+#   3) 外部停止信号：CampaignState.status == "stopped"（人工介入）
+# 注意 consumed 的口径：running / evaluating / succeeded / 已提交 job 的
+# planned / **失败但有指标的 failed** 都算已消耗。
+# 最后一条容易漏——失败但已跑出指标的轮次同样烧了 GPU 时间，
+# 不计数的话预算会被"失败重试"悄悄突破。
 def _campaign_stop_reason(experiment: Any) -> str | None:
     state = sync_campaign_state(experiment.campaign_id)
     if state is not None and state.status == "stopped":
@@ -2792,6 +2908,14 @@ def _evaluation_dataset_ready(experiment: Any, dataset: DatasetVersion) -> bool:
     )
 
 
+# 【中文】Campaign 推进：评估本轮 → 决策 keep/reject → 幂等启动下一轮。
+# 两个可靠性设计值得记：
+#   1) **文件锁 + 300 秒超时**：真实 Holdout 评估可能跑好几分钟。若 Celery
+#      重复投递同一条推进任务，后到者必须等第一个持有者跑完再走幂等快路径，
+#      而不是 10 秒后抢锁失败报错——后者会污染任务可靠性指标，
+#      也会让运维误以为系统不稳定。
+#   2) **幂等**：推进完成后复用同一个 run_id 启动下一轮，重复投递不会产生
+#      两条并行实验（否则同一张卡上会同时跑两个训练）。
 def advance_training_campaign(
     run_id: str,
     *,
@@ -2842,7 +2966,7 @@ def advance_training_campaign(
                 raise ValueError(f"training job has no weights artifact: {job.job_id}")
             experiment.status = "evaluating"
             experiment.evidence = {**experiment.evidence, "holdout_evaluation_status": "running"}
-            experiment.updated_at = _now_iso()
+            experiment.updated_at = now_iso()
             experiment_store.upsert(experiment)
             try:
                 result = evaluator(
@@ -2903,7 +3027,7 @@ def advance_training_campaign(
                     "holdout_evaluation_status": "failed",
                     "holdout_evaluation_error": experiment.stop_reason,
                 }
-                experiment.updated_at = _now_iso()
+                experiment.updated_at = now_iso()
                 experiment_store.upsert(experiment)
                 run.status = "failed"
                 run.error = experiment.stop_reason
@@ -2912,7 +3036,7 @@ def advance_training_campaign(
                     outcome="failed",
                     summary=experiment.stop_reason,
                 ))
-                run.updated_at = _now_iso()
+                run.updated_at = now_iso()
                 training_agent_run_store.upsert(run)
                 return run
 
@@ -2945,7 +3069,7 @@ def advance_training_campaign(
             ))
         run.status = "completed"
         run.error = None
-        run.updated_at = _now_iso()
+        run.updated_at = now_iso()
         if not any(
             call.tool == "evaluate_locked_holdout" and call.outcome == "succeeded"
             for call in run.tool_calls
@@ -3037,7 +3161,7 @@ def advance_training_campaign(
                 result={"error": stop_reason},
             ))
             experiment.evidence = {**experiment.evidence, "campaign_stop_reason": stop_reason}
-            experiment.updated_at = _now_iso()
+            experiment.updated_at = now_iso()
             training_agent_run_store.upsert(run)
             experiment_store.upsert(experiment)
             return run
@@ -3086,7 +3210,7 @@ def advance_training_campaign(
                 result={"run_id": next_run.run_id, "experiment_id": next_run.experiment_id},
             ))
         training_agent_run_store.upsert(run)
-        experiment.updated_at = _now_iso()
+        experiment.updated_at = now_iso()
         experiment_store.upsert(experiment)
         return run
 
@@ -3134,10 +3258,10 @@ def retry_training_evaluation(run_id: str) -> TrainingAgentRun:
     experiment.decision = "pending"
     experiment.stop_reason = None
     experiment.evidence = evidence
-    experiment.updated_at = _now_iso()
+    experiment.updated_at = now_iso()
     run.status = "submitted"
     run.error = None
-    run.updated_at = _now_iso()
+    run.updated_at = now_iso()
     run.tool_calls.append(_record(
         "retry_development_evaluation",
         {"experiment_id": experiment.experiment_id, "job_id": job.job_id},
@@ -3181,14 +3305,14 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
         try:
             created_at = datetime.fromisoformat(run.created_at)
             if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
+                created_at = created_at.replace(tzinfo=UTC)
             planning_age = (now_beijing() - created_at).total_seconds()
         except ValueError:
             planning_age = 0
         if planning_age > 15 * 60:
             run.status = "failed"
             run.error = "planning was interrupted before a training plan was persisted"
-            run.updated_at = _now_iso()
+            run.updated_at = now_iso()
             run.tool_calls.append(ToolCallRecord(
                 tool="training_agent",
                 outcome="failed",
@@ -3209,7 +3333,7 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                 experiment.status = "failed"
                 experiment.decision = "stop"
                 experiment.stop_reason = run.error
-                experiment.updated_at = _now_iso()
+                experiment.updated_at = now_iso()
                 experiment_store.upsert(experiment)
     else:
         previous_status = run.analysis.status if run.analysis else None
@@ -3305,7 +3429,7 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
             if evaluation_status == "failed":
                 run.status = "failed"
                 run.error = str(experiment.evidence.get("holdout_evaluation_error") or experiment.stop_reason)
-                run.updated_at = _now_iso()
+                run.updated_at = now_iso()
                 training_agent_run_store.upsert(run)
                 return run
             if evaluation_status != "succeeded":
@@ -3320,7 +3444,7 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                             "holdout_evaluation_status": "queued",
                             "campaign_advance_task_id": getattr(task, "id", None),
                         }
-                        experiment.updated_at = _now_iso()
+                        experiment.updated_at = now_iso()
                         experiment_store.upsert(experiment)
                     except Exception as exc:
                         run.status = "failed"
@@ -3333,9 +3457,9 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                             "holdout_evaluation_status": "failed",
                             "holdout_evaluation_error": run.error,
                         }
-                        experiment.updated_at = _now_iso()
+                        experiment.updated_at = now_iso()
                         experiment_store.upsert(experiment)
-                        run.updated_at = _now_iso()
+                        run.updated_at = now_iso()
                         training_agent_run_store.upsert(run)
                         return run
                 run.status = "submitted"
@@ -3346,7 +3470,7 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                     if experiment.evaluation_protocol == "separated_v2"
                     else "训练已成功，正在等待锁定的独立验证集评估。"
                 )
-                run.updated_at = _now_iso()
+                run.updated_at = now_iso()
                 training_agent_run_store.upsert(run)
                 return run
         if job.status == "succeeded":
@@ -3360,6 +3484,6 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
             run.analysis = analyze_training_job(job)
         if previous_status != run.analysis.status or previous_headline != run.analysis.headline:
             run.tool_calls.append(_record("analyze_training_result", {"job_id": job.job_id}, run.analysis.headline))
-    run.updated_at = _now_iso()
+    run.updated_at = now_iso()
     training_agent_run_store.upsert(run)
     return run

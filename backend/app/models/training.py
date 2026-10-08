@@ -8,10 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from backend.app.core.time import now_iso
 
 
-def _now_iso() -> str:
-    return now_iso()
-
-
 class TrainingHyperParams(BaseModel):
     """Minimal Ultralytics hyper-parameter set for reproducible training."""
 
@@ -106,5 +102,5 @@ class TrainingJob(BaseModel):
     error_message: str | None = None
     promoted_version_id: str | None = None
     notes: str = ""
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
     model_config = ConfigDict(validate_assignment=True)

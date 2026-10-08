@@ -12,11 +12,6 @@ from pydantic import BaseModel, Field
 
 from backend.app.core.time import now_iso
 
-
-def _now_iso() -> str:
-    return now_iso()
-
-
 AgentRunStatus = Literal["pending", "running", "succeeded", "failed", "canceled"]
 ToolInvocationStatus = Literal["running", "succeeded", "failed"]
 ArtifactType = Literal[
@@ -42,8 +37,8 @@ class AgentRun(BaseModel):
     input_ref: dict[str, Any] = Field(default_factory=dict)
     output_ref: dict[str, Any] = Field(default_factory=dict)
     current_step: str | None = None
-    started_at: str = Field(default_factory=_now_iso)
-    updated_at: str = Field(default_factory=_now_iso)
+    started_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
     finished_at: str | None = None
     error_message: str | None = None
     trace_id: str
@@ -61,7 +56,7 @@ class ToolInvocation(BaseModel):
     status: ToolInvocationStatus = "running"
     error_type: str | None = None
     error_message: str | None = None
-    started_at: str = Field(default_factory=_now_iso)
+    started_at: str = Field(default_factory=now_iso)
     finished_at: str | None = None
 
 
@@ -72,7 +67,7 @@ class Artifact(BaseModel):
     sha256: str | None = None
     producer_run_id: str
     metadata: dict[str, Any] = Field(default_factory=dict)
-    created_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
 
 
 class AgentRunTrace(BaseModel):

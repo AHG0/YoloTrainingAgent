@@ -1,7 +1,7 @@
 """Trainer runner、持久化队列、断点恢复与模型注册测试。"""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -140,7 +140,7 @@ def test_submit_job_ids_are_unique_within_the_same_second(tmp_path: Path, monkey
     job_store = TrainingJobStore(directory=tmp_path / "jobs")
     monkeypatch.setattr(trainer_service, "dataset_version_store", dv_store)
     monkeypatch.setattr(trainer_service, "training_job_store", job_store)
-    monkeypatch.setattr(trainer_service, "_now_compact", lambda: "20260712_120000")
+    monkeypatch.setattr(trainer_service, "now_compact", lambda: "20260712_120000")
     _make_dataset(dv_store)
 
     first = submit_job(SubmitTrainingRequest(dataset_id="ds_unit"), runner=lambda *_: None)
@@ -509,7 +509,7 @@ def test_reconcile_celery_failure_repairs_stuck_running_job(
         status="running",
         execution_backend="celery",
         celery_task_id="failed-task",
-        started_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
+        started_at=(datetime.now(UTC) - timedelta(minutes=2)).isoformat(),
         log_path=str(log_path),
         progress={"stage": "training", "epoch": 1, "epochs": 5},
         hyper_params=TrainingHyperParams(epochs=5),
@@ -706,7 +706,7 @@ def test_reconcile_stale_running_job_as_failed(
         job_id="job_stale",
         dataset_id="ds_x",
         status="running",
-        started_at=(datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
+        started_at=(datetime.now(UTC) - timedelta(minutes=10)).isoformat(),
         log_path=str(log_path),
         hyper_params=TrainingHyperParams(epochs=50),
     )
@@ -750,7 +750,7 @@ def test_reconcile_completed_running_job_from_artifacts(
         job_id="job_complete",
         dataset_id="ds_x",
         status="running",
-        started_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
+        started_at=(datetime.now(UTC) - timedelta(minutes=2)).isoformat(),
         log_path=str(log_path),
         hyper_params=TrainingHyperParams(epochs=2),
     )
@@ -774,7 +774,7 @@ def test_reconcile_does_not_fail_celery_owned_job_without_local_thread(
         dataset_id="ds_x",
         status="running",
         execution_backend="celery",
-        started_at=(datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
+        started_at=(datetime.now(UTC) - timedelta(minutes=10)).isoformat(),
     )
 
     reconciled = trainer_service.reconcile_job(job)

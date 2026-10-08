@@ -78,7 +78,7 @@ class TrainerJobResponse(BaseModel):
     notes: str = ""
 
     @classmethod
-    def from_job(cls, job: TrainingJob, log_lines: int = 40) -> "TrainerJobResponse":
+    def from_job(cls, job: TrainingJob, log_lines: int = 40) -> TrainerJobResponse:
         return cls(
             job_id=job.job_id,
             dataset_id=job.dataset_id,
@@ -135,9 +135,9 @@ def create_job(payload: SubmitJobPayload) -> TrainerJobResponse:
         )
         return TrainerJobResponse.from_job(job)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/jobs", response_model=list[TrainingJob])
@@ -256,4 +256,4 @@ def promote(job_id: str, payload: PromotePayload | None = None) -> ModelVersion:
             base_version_id=(payload.base_version_id if payload else None),
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -25,7 +25,7 @@ class ParameterRule(BaseModel):
     cost_weight: float = Field(default=0, ge=0)
 
     @model_validator(mode="after")
-    def validate_rule(self) -> "ParameterRule":
+    def validate_rule(self) -> ParameterRule:
         if self.strategy == "candidate_selection" and self.source is None and not self.values:
             raise ValueError("candidate_selection requires source or values")
         if self.strategy == "bounded_generation" and self.maximum is None:

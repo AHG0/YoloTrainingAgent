@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from typing import Any, TypedDict
@@ -37,6 +38,8 @@ from backend.app.services.contract import (
 from backend.app.services.rag_service import rag_service
 from backend.app.services.rule_service import RuleCheckResult, check_alarm_rules
 
+_LOGGER = logging.getLogger("gdsagent.agent_graph")
+
 _REGISTRY = get_model_registry()
 _GENERATE_POLICY = _REGISTRY.policy("generate", {"json_retry_attempts": 3})
 _CRITIC_POLICY = _REGISTRY.policy(
@@ -63,7 +66,7 @@ def _build_visual_inspector() -> VLMAdapter | None:
     try:
         return build_visual_inspector(_REGISTRY)
     except (KeyError, NotImplementedError) as exc:
-        print(f"  !! visual_inspect disabled (vlm not configured): {exc}")
+        _LOGGER.warning("visual_inspect disabled (vlm not configured): %s", exc)
         return None
 
 

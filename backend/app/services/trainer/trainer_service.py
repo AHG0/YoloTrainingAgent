@@ -4,15 +4,39 @@ FastAPI owns job creation and querying. Celery workers own actual YOLO
 training. The persistence calls are kept behind store functions so the current
 JSON store can be replaced by SQLAlchemy/PostgreSQL without changing API code.
 """
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】训练任务的"控制面"：负责提交、取消、断点恢复、状态对账。
+#
+# 【职责边界（面试高频）】
+#   FastAPI 只负责"建任务、查任务"，**绝不直接在请求进程里跑训练**；
+#   Celery worker 独占训练执行。原因是"任务持久化所有权"问题：
+#   API 进程重启（发版、崩溃）时后台线程会随之消失，
+#   而一次 YOLO 训练要跑数小时并逐 Epoch 更新进度，
+#   交给 Celery 才能保证所有权独立于 API 生命周期。
+#
+# 【四条硬边界】
+#   1) 锁定 Holdout（purpose='holdout'）永远不允许被提交训练
+#   2) base_weights 必须在决策空间白名单内（防加载任意本地权重文件）
+#   3) initial_weights_path 必须是受管产物（防路径穿越读系统文件）
+#   4) 训练设备必须真实可用；开启 TRAINER_REQUIRE_GPU 时不允许悄悄回退 CPU
+#
+# 【对账机制】reconcile_job / reconcile_running_jobs：
+#   Celery 结果可能丢失（Redis 重启、worker 被强杀），Job 会永远卡在 running。
+#   对账用 Celery 的实际状态修正数据库状态，避免留下"幽灵 running 任务"；
+#   超时的 running 会被转成 error，而不是无限期挂着。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
+import logging
 import shutil
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from backend.app.core.config import PROJECT_ROOT, settings
 from backend.app.core.time import now_beijing, now_compact, now_iso
@@ -26,9 +50,7 @@ from backend.app.stores import (
     training_job_store,
 )
 
-
-def _now_compact() -> str:
-    return now_compact()
+_LOGGER = logging.getLogger("gdsagent.trainer")
 
 
 @dataclass
@@ -94,8 +116,8 @@ def _append_reconcile_log(job: TrainingJob, message: str) -> None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as f:
             f.write(f"[{now_iso()}] {message}\n")
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001
+        _LOGGER.warning("failed to append reconcile log for job %s", job.job_id, exc_info=True)
 
 
 def _new_training_task_id() -> str:
@@ -149,7 +171,7 @@ def celery_queue_availability() -> dict[str, bool]:
         settings.trainer_task_queue,
         settings.evaluation_task_queue,
     }
-    availability = {queue: False for queue in required}
+    availability = dict.fromkeys(required, False)
     try:
         from redis import Redis
 
@@ -188,9 +210,6 @@ def celery_queue_availability() -> dict[str, bool]:
 def training_queue_available() -> bool:
     return celery_queue_availability()[settings.trainer_task_queue]
 
-
-def required_celery_queues_available() -> bool:
-    return all(celery_queue_availability().values())
 
 
 def active_celery_jobs() -> list[tuple[TrainingJob, str]]:
@@ -345,6 +364,14 @@ def _reconcile_terminal_celery_state(job: TrainingJob) -> TrainingJob:
     return job
 
 
+# 【中文】状态对账。这里有一个容易踩坑的设计取舍，写在 docstring 里也强调一次：
+#   **绝不能因为"API 进程看不到本地线程"就把 Celery 持有的 running 任务判死。**
+#   API 与 worker 是两个进程，API 侧没有线程是完全正常的；
+#   若按"本地没线程 => 失败"来判，每次 API 重启都会把正在跑的训练误杀。
+#   因此 Celery 任务交给 worker 自己更新共享存储；
+#   只有确认 Celery 侧已终态（结果可查/任务丢失）才在此修正状态。
+# 对 failed 任务的顺带处理：同步 resume_available 标记，
+# 让前端知道"这个失败还能不能断点恢复"。
 def reconcile_job(job: TrainingJob) -> TrainingJob:
     """Repair stale jobs created before Celery became mandatory.
 
@@ -417,6 +444,11 @@ def reconcile_running_jobs() -> list[TrainingJob]:
     return [reconcile_job(job) for job in jobs]
 
 
+# 【中文】提交训练任务 —— 训练入口的最后一道防线。
+# 注意三道校验都放在**这里**而不是 API 层：
+# 因为 Celery worker、Harness、Benchmark 都可能调用本函数，
+# 校验放在唯一入口才能保证"不管谁调都拦得住"。
+# 若只放在 API 层，绕过 HTTP 直接调用就能把盲测集送进训练。
 def submit_job(
     req: SubmitTrainingRequest,
     runner: Callable[[TrainingJob, Callable[[TrainingJob], None]], Any] | None = None,
@@ -460,7 +492,7 @@ def submit_job(
     if runner is None:
         trainer_runner.validate_training_device(hyper_params.device)
 
-    job_id = f"job_{task}_{_now_compact()}_{uuid.uuid4().hex[:8]}"
+    job_id = f"job_{task}_{now_compact()}_{uuid.uuid4().hex[:8]}"
     job = TrainingJob(
         job_id=job_id,
         dataset_id=req.dataset_id,
@@ -524,6 +556,13 @@ def submit_job(
     return job
 
 
+# 【中文】取消任务。两路并行的取消，因为执行可能落在任意一侧：
+#   1) Celery 侧：revoke(task_id, terminate=True, SIGTERM) 直接终止进程
+#   2) 分布式执行侧：cancel_distributed_execution 置取消标记
+# 为什么需要第 2 条：Celery revoke 只能终止"已经在跑的 worker"，
+# 若任务还在 outbox 排队、或已被 claim 但尚未拉起，revoke 打不到它。
+# 取消标记由执行体主动检查（取消栅栏），保证任何阶段都能停下来。
+# 另外 succeeded/failed 是终态，直接原样返回——终态不可回退。
 def cancel_job(job_id: str, *, reason: str = "cancelled by operator") -> TrainingJob:
     job = training_job_store.get(job_id)
     if job is None:
@@ -535,8 +574,10 @@ def cancel_job(job_id: str, *, reason: str = "cancelled by operator") -> Trainin
             from backend.app.tasks.celery_app import celery_app
 
             celery_app.control.revoke(job.celery_task_id, terminate=True, signal="SIGTERM")
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning(
+                "failed to revoke celery task %s for job %s", job.celery_task_id, job_id, exc_info=True
+            )
     from backend.app.services.distributed import cancel_distributed_execution
 
     cancel_distributed_execution(
@@ -584,6 +625,14 @@ def cancel_job(job_id: str, *, reason: str = "cancelled by operator") -> Trainin
     return job
 
 
+# 【中文】断点恢复：从 last.pt 续跑，而不是从头重训。
+# 三道前置检查缺一不可：
+#   1) 只有 failed / cancelled 的任务可恢复（succeeded 的没必要，running 的会冲突）
+#   2) 必须存在 last.pt 检查点——没有就明确报错，
+#      而不是"假装恢复"实际从零开始（那样会静默浪费几小时 GPU）
+#   3) 训练队列必须可用，否则恢复后没人执行，任务又卡死
+# 恢复轮数取 max(已记录 epoch, results.csv 实际完成轮数)，
+# 用两个来源取大值，防止进度记录落后于实际训练进度导致重复训练。
 def resume_job(job_id: str) -> TrainingJob:
     job = training_job_store.get(job_id)
     if job is None:
@@ -687,7 +736,7 @@ def promote_job(
     dv = dataset_version_store.get(job.dataset_id)
     dataset_size = dv.sample_count if dv else 0
 
-    version_id = f"v_{job.task}_{_now_compact()}_{uuid.uuid4().hex[:8]}"
+    version_id = f"v_{job.task}_{now_compact()}_{uuid.uuid4().hex[:8]}"
     version = ModelVersion(
         version_id=version_id,
         model_name=job.model_name,

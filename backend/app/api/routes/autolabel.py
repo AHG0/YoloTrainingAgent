@@ -64,7 +64,7 @@ def trigger_external_autolabel(
     try:
         return run_external_autolabel(payload)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(status_code=504, detail="external autolabel execution timed out") from exc
     except OSError as exc:

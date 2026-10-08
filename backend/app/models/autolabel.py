@@ -11,11 +11,6 @@ from pydantic import BaseModel, Field
 
 from backend.app.core.time import now_iso
 
-
-def _now_iso() -> str:
-    return now_iso()
-
-
 SAFE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,199}$"
 
 
@@ -80,8 +75,8 @@ class WorkflowState(BaseModel):
     ] = "raw"
     pipeline_id: str = "gds_autolabel_agent"
     pipeline_version: str = "0.1.0"
-    created_time: str = Field(default_factory=_now_iso)
-    updated_time: str = Field(default_factory=_now_iso)
+    created_time: str = Field(default_factory=now_iso)
+    updated_time: str = Field(default_factory=now_iso)
 
 
 class ExportState(BaseModel):
@@ -129,7 +124,7 @@ class BatchRun(BaseModel):
     batch_id: str = Field(pattern=SAFE_ID_PATTERN)
     pipeline_id: str = "gds_autolabel_agent"
     pipeline_version: str = "0.1.0"
-    started_at: str = Field(default_factory=_now_iso)
+    started_at: str = Field(default_factory=now_iso)
     finished_at: str | None = None
     total_rows: int = 0
     ok_count: int = 0
@@ -150,7 +145,7 @@ class ReviewRecord(BaseModel):
     review_id: str = Field(pattern=SAFE_ID_PATTERN)
     sample_id: str = Field(pattern=SAFE_ID_PATTERN)
     batch_id: str = Field(pattern=SAFE_ID_PATTERN)
-    enqueued_at: str = Field(default_factory=_now_iso)
+    enqueued_at: str = Field(default_factory=now_iso)
     priority: Literal["low", "medium", "high"] = "medium"
     reason: str
     priority_score: float | None = None

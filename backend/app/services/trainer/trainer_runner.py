@@ -3,31 +3,47 @@
 The runner is synchronous by design. FastAPI creates a TrainingJob and Celery
 calls this module inside a worker process. Tests may still call it directly.
 """
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】真正的 YOLO 训练执行体（在 Celery worker 进程里跑）。
+#
+# 【为什么设计成同步（synchronous by design）】
+#   训练是 CPU/GPU 密集的长任务，worker 里用同步代码最简单也最可控：
+#   没有事件循环、没有协程调度干扰 CUDA 上下文，
+#   也便于用 --pool=solo 独占显卡。异步化在这里没有收益，只有风险。
+#
+# 【失败必须"响亮"】
+#   Ultralytics 没装 / data.yaml 缺失，都直接抛错，绝不静默降级成"假装训练"。
+#   同理，设备不可用时的处理由 validate_training_device 在**入队前**拦下，
+#   避免排了半小时队才发现没 GPU。
+#
+# 【取消是协作式的】
+#   训练过程中检查分布式取消标记，命中则抛 TrainingCancelled。
+#   不用 SIGKILL 硬杀，是为了让 job 有机会落 final 状态与日志。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import csv
 import json
+import logging
 import math
 import os
 import shutil
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from backend.app.core.config import PROJECT_ROOT, settings
 from backend.app.core.time import now_iso
 from backend.app.models.training import TrainingJob
 from backend.app.stores import dataset_version_store
 
+_LOGGER = logging.getLogger("gdsagent.trainer")
+
 
 class TrainingCancelled(RuntimeError):
     """Raised by the persistence fence when an operator cancels a live job."""
-
-
-
-def _now_iso() -> str:
-    return now_iso()
 
 
 def _ultralytics_available() -> bool:
@@ -50,6 +66,12 @@ def _torch_cuda_state() -> tuple[bool, int]:
         return False, 0
 
 
+# 【中文】设备解析与回退。逐条分支都返回 (设备, 回退说明)，
+# 说明文本会被写进日志——**回退必须留下痕迹**。
+# 若静默从 GPU 回退到 CPU，一次训练可能从 20 分钟变成几小时，
+# 用户只会觉得"系统很慢"，永远查不到根因。
+# 是否允许回退由上层 validate_training_device 依据
+# TRAINER_REQUIRE_GPU 决定；本函数只负责如实解析。
 def _resolve_device(requested: str | None) -> tuple[str, str | None]:
     raw = (requested or "").strip().lower()
     cuda_available, cuda_count = _torch_cuda_state()
@@ -84,6 +106,12 @@ def _resolve_device(requested: str | None) -> tuple[str, str | None]:
     return "cpu", f"device={requested} unrecognized; fell back to 'cpu'"
 
 
+# 【中文】入队前的设备校验：fail-fast，绝不"排了队才发现没 GPU"。
+# 关键策略开关 TRAINER_REQUIRE_GPU：
+#   开启时，只要解析结果不是 CUDA 设备就直接抛错——
+#   **不允许悄悄回退 CPU**。这条很重要：YOLO 训练在 CPU 上要跑几十小时，
+#   若允许静默回退，用户会以为任务在正常跑，实际是在空烧时间。
+#   显式失败虽然难看，但能让问题在第一时间暴露。
 def validate_training_device(requested: str | None) -> str:
     """Resolve a device and fail before enqueueing a job that cannot run."""
     resolved, _note = _resolve_device(requested)
@@ -132,7 +160,7 @@ def _artifact_dir(job: TrainingJob) -> Path:
 
 def _append_log(log_path: Path, message: str) -> None:
     with log_path.open("a", encoding="utf-8") as f:
-        f.write(f"[{_now_iso()}] {message}\n")
+        f.write(f"[{now_iso()}] {message}\n")
 
 
 def _write_metrics(metrics_path: Path, job: TrainingJob, metrics: dict[str, float]) -> None:
@@ -141,7 +169,7 @@ def _write_metrics(metrics_path: Path, job: TrainingJob, metrics: dict[str, floa
         "dataset_id": job.dataset_id,
         "metrics": metrics,
         "hyper_params": job.hyper_params.model_dump(),
-        "created_at": _now_iso(),
+        "created_at": now_iso(),
     }
     metrics_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -172,6 +200,13 @@ def _extract_metrics_from_results_csv(results_csv: Path) -> tuple[dict[str, floa
     return metrics, last_epoch
 
 
+# 【中文】实时进度上报器（挂 Ultralytics 回调）。
+# 核心是**节流（throttled）**：Ultralytics 每个 batch 都会触发回调，
+# 一个 epoch 可能上千次。若每次都落库，数据库写入会拖慢训练本身，
+# 甚至让 GPU 等 IO。因此按时间窗口聚合后再回写。
+# 另一个细节：persistence_degraded 标记——
+# 落库失败时不让训练中断，只标记持久化降级，
+# 因为训练本身（几小时 GPU）比进度记录重要得多。
 class _LiveProgressReporter:
     """Persist throttled batch-level progress from Ultralytics callbacks."""
 
@@ -331,8 +366,8 @@ def _run_ultralytics(
         import cv2  # type: ignore
 
         cv2.setNumThreads(1)
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("cv2 unavailable; skip setting opencv thread limit")
 
     hp = job.hyper_params
     resolved_device, device_note = _resolve_device(hp.device)
@@ -463,6 +498,12 @@ def _run_ultralytics(
     return metrics
 
 
+# 【中文】训练主入口（worker 内执行）。
+# 前置 fail-fast 三连：Ultralytics 未装 → 抛错；data.yaml 缺失 → 抛错；
+# 设备不可用 → 上层已拦。宁可任务立刻失败，也不跑一个注定无意义的训练。
+# 进度更新通过 on_update 回调回写 job（由调用方决定落库时机），
+# 这样 runner 不依赖任何具体存储实现，测试里可以直接传 lambda。
+# 断点恢复：resume_from 存在时从上次 epoch 继续，progress 阶段标为 resuming。
 def run_training_job(
     job: TrainingJob,
     on_update: Callable[[TrainingJob], None],
@@ -477,7 +518,7 @@ def run_training_job(
     job.metrics_path = str(metrics_path)
     job.status = "running"
     if not job.started_at:
-        job.started_at = _now_iso()
+        job.started_at = now_iso()
     job.finished_at = None
     job.error = None
     job.error_message = None
@@ -562,7 +603,7 @@ def run_training_job(
         _append_log(log_path, "TRACEBACK:\n" + traceback.format_exc())
     finally:
         job.elapsed_ms = previous_elapsed_ms + int((time.monotonic() - started) * 1000)
-        job.finished_at = _now_iso()
+        job.finished_at = now_iso()
         on_update(job)
     return job
 
@@ -587,6 +628,6 @@ def runtime_snapshot() -> dict[str, object]:
             properties = torch.cuda.get_device_properties(0)
             snapshot["cuda_device_name"] = properties.name
             snapshot["cuda_total_memory_gb"] = round(properties.total_memory / (1024 ** 3), 2)
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("failed to read cuda device properties", exc_info=True)
     return snapshot

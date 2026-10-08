@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,8 @@ from backend.app.models.dataset import DatasetSplit, DatasetVersion
 from backend.app.models.model_eval import ModelVersion, TrainingConfig
 from backend.app.services.exporters import export_dataset_to_yolo
 from backend.app.stores import autolabel_sample_store
+
+_LOGGER = logging.getLogger("gdsagent.model_eval")
 
 
 class DetectionBox(BaseModel):
@@ -119,7 +122,7 @@ def evaluate_weights_on_holdout(
     task: str,
     training_dataset_id: str,
     holdout: DatasetVersion,
-    runner: "YoloEvaluationRunner | None" = None,
+    runner: YoloEvaluationRunner | None = None,
 ) -> YoloEvalResult:
     """Evaluate an unregistered training artifact on an immutable holdout."""
     path = Path(weights_path)
@@ -175,7 +178,7 @@ class YoloEvaluationRunner:
         if not isinstance(val_values, list):
             val_values = [val_values]
         val_dirs = [_resolve_yaml_split_path(data_yaml, data, value) for value in val_values]
-        names_raw = data.get("names") or {i: name for i, name in enumerate(holdout.classes)}
+        names_raw = data.get("names") or dict(enumerate(holdout.classes))
         if isinstance(names_raw, dict):
             names = {int(k): str(v) for k, v in names_raw.items()}
         else:
@@ -341,7 +344,7 @@ def _per_class(metrics_obj: Any, names: dict[int, str]) -> dict[str, dict[str, f
         for key, source in (("precision", precision), ("recall", recall)):
             try:
                 values[key] = float(source[class_id])
-            except Exception:
+            except (TypeError, KeyError, IndexError, ValueError):
                 pass
         if values:
             result[class_name] = values

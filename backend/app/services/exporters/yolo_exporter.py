@@ -17,9 +17,9 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
 
 import yaml  # type: ignore[import-not-found]
 
@@ -189,7 +189,7 @@ def export_dataset_to_yolo(
         "path": str(out_root.resolve()),
         "train": "images/train",
         "val": "images/val",
-        "names": {i: name for i, name in enumerate(classes)},
+        "names": dict(enumerate(classes)),
         "nc": len(classes),
     }
     (out_root / "data.yaml").write_text(

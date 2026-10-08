@@ -54,7 +54,7 @@ class BenchmarkRequest(BaseModel):
     fixed_hyper_params: TrainingHyperParams | None = None
 
     @model_validator(mode="after")
-    def validate_design(self) -> "BenchmarkRequest":
+    def validate_design(self) -> BenchmarkRequest:
         self.strategies = list(dict.fromkeys(self.strategies))
         self.seeds = list(dict.fromkeys(self.seeds))
         if not self.strategies:

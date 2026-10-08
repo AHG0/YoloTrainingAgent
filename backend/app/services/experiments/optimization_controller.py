@@ -10,13 +10,38 @@ surrogate balances holdout mAP50-95, recall and observed/estimated GPU cost.
 by the training agent.  ``select_campaign_candidate`` exposes the complete
 selection evidence for tests, audit storage and future UI/API consumers.
 """
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】自主多轮实验（Campaign）的"下一轮试什么"决策器。
+#
+# 【为什么不直接用 Optuna / 网格搜索】
+#   搜索库只会给出"数学上最值得试"的点，它不知道：
+#     - 这个参数组合在决策空间里合不合法
+#     - 这轮还剩多少 epoch / GPU 小时预算
+#     - 哪些配置这轮 Campaign 已经试过了
+#   因此这里**不让搜索库直接产出 YOLO 参数**，而是：
+#     1) 从版本化决策空间里生成"单参数组变更"的合法候选
+#        （一次只改一组，见 _single_changed_group —— 这样指标变化才可归因）
+#     2) 剔除本轮已评估过的配置
+#     3) 用一个小型确定性代理模型（surrogate）打分排序，
+#        权衡：Holdout mAP50-95、Recall、已观测/预估 GPU 成本
+#
+# 【可审计性是硬要求】
+#   select_campaign_candidate 返回**完整选择证据**（为什么选它、
+#   其他候选得多少分、排除了谁及原因），而不是只返回一个配置。
+#   因为 autonomous experiment 最怕"说不清为什么这么试"。
+#
+# 【幂等】同样的历史 + 约束 → 同样的结果，且不修改任何实验状态，
+#   所以在被重试的 Celery 控制任务里重复调用是安全的。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import json
 import math
 import statistics
 from collections import defaultdict
-from typing import Any, Iterable, Literal
+from collections.abc import Iterable
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -32,6 +57,13 @@ _AUGMENTATION_PROFILES: dict[str, dict[str, float | int]] = {
     "small_object": {"mosaic": 1.0, "mixup": 0.1, "scale": 0.7, "close_mosaic": 10},
 }
 _AUGMENTATION_KEYS = frozenset({"mosaic", "mixup", "scale", "close_mosaic"})
+# 【中文】探索先验：给"还没试过的参数组"一点额外加分。
+# 数值大小代表我们认为"试这个参数组"的探索价值：
+#   base_weights 最高（换模型骨架收益方差最大）
+#   patience / training_duration 为 0 —— 这俩只影响训练时长，
+#   几乎不影响模型能力，探索它们纯属浪费 GPU。
+# 这是典型的 exploration vs exploitation 权衡：
+# 纯贪心会一直围着当前最优点打转，加一点先验才能跳出局部最优。
 _EXPLORATION_PRIOR = {
     "base_weights": 0.05,
     "imgsz": 0.04,
@@ -176,6 +208,14 @@ def _augmentation_profile(params: TrainingHyperParams) -> str:
     return "balanced"
 
 
+# 【中文】成本预测。两种口径，并在返回值里**显式标注用的是哪一种**：
+#   1) observed_gpu_hours —— 有历史：用"GPU 小时 / 复杂度单位"的中位数
+#      外推。取中位数而非均值，是因为偶发的长尾（某次 OOM 重试、
+#      机器被抢占）会把均值拉偏。
+#   2) complexity_proxy  —— 无历史：用固定 0.01 GPU 小时/单位兜底。
+# 关键设计：兜底值也要带上"未校准"的标记，让审计报告能看出
+# "这个成本是拍的，不是测的"。若把估算值伪装成实测值，
+# 后续基于成本做的预算决策就建立在了假数据上。
 def _forecast_cost(
     candidate: TrainingHyperParams,
     history: list[ExperimentRecord],
@@ -230,6 +270,13 @@ def _group_distance(left: TrainingHyperParams, right: TrainingHyperParams) -> in
     return distance
 
 
+# 【中文】判断两份配置是否**只差一个参数组**。
+# 这是"可归因性"的核心：一次只改一组，指标变了好归因、变了坏也好回滚。
+# 若同时改 3 个参数，指标掉了根本不知道怪谁——
+# 那样的多轮实验跑 10 轮也积累不出任何知识。
+# 返回 None 表示"改动了 0 组或多组"，候选会被排除。
+# 注意 epochs 被归到 training_duration 组：
+# 它影响的是训练时长而非模型容量，探索价值低（见 _EXPLORATION_PRIOR）。
 def _single_changed_group(
     left: TrainingHyperParams,
     right: TrainingHyperParams,
@@ -317,6 +364,13 @@ def _candidate_values(
     }
 
 
+# 【中文】围绕当前 anchor 配置生成候选集。
+# 三重去重，保证每一轮推出来的候选都是"新东西"：
+#   1) signature == anchor_signature —— 与当前配置相同，跳过
+#   2) signature in seen           —— 本轮已生成过，跳过
+#   3) _replace_group 抛 ValueError —— 不合法的组合（越界/不满足倍数约束），跳过
+# 第 3 条是决策空间校验在这里的落地：生成阶段就过滤掉不合法候选，
+# 而不是等到提交训练时才被拒（那时已经浪费了一轮调度）。
 def _generate_candidates(
     anchor: TrainingHyperParams,
     constraints: TrainingAgentConstraints,
@@ -357,6 +411,17 @@ def _group_effects(history: list[ExperimentRecord], primary: str) -> dict[str, f
     return {group: statistics.fmean(values) for group, values in evidence.items()}
 
 
+# 【中文】选择下一轮候选，返回完整审计证据。
+# 流程：按剩余预算压 epochs 上限 → 校验权重白名单 → 取可比历史 →
+#       过滤策略不兼容配置 → 生成候选 → 打分排序 → 返回。
+# 三个值得强调的设计：
+#   1) **只读不写**：不修改任何实验状态，因此在 Celery 重试场景下
+#      重复调用完全安全（不会重复消耗预算、不会改写历史）。
+#   2) **确定性**：相同历史 + 相同约束必然给出相同结果，
+#      这让 Harness 能对它做回放回归。
+#   3) **排除项要记录**：excluded 里既记录"不可比"也记录"策略不兼容"的
+#      实验 ID。被排除的历史不是被遗忘——审计时要能回答
+#      "为什么这条历史没参与决策"。
 def select_campaign_candidate(
     experiment: ExperimentRecord,
     constraints: TrainingAgentConstraints,
@@ -398,7 +463,7 @@ def select_campaign_candidate(
     finite_costs = [float(value) for value in observed_costs if value is not None]
 
     observed_rewards: dict[str, float] = {}
-    for item, cost in zip(comparable, observed_costs):
+    for item, cost in zip(comparable, observed_costs, strict=False):
         map_metric = float(item.metrics.get("map50_95", item.metrics[primary]))
         recall = float(item.metrics.get("recall", recall_default))
         quality = 0.65 * _minmax(map_metric, map_values) + 0.35 * _minmax(recall, recall_present)
@@ -508,25 +573,25 @@ def select_campaign_candidate(
     forecasts = [_forecast_cost(candidate, comparable)[0] for _, candidate in unique_candidates]
     forecast_source = _forecast_cost(unique_candidates[0][1], comparable)[1]
     ranked_payloads: list[dict[str, Any]] = []
-    for (group, candidate), estimated_cost in zip(unique_candidates, forecasts):
+    for (group, candidate), estimated_cost in zip(unique_candidates, forecasts, strict=False):
         distances = [_group_distance(candidate, item.hyper_params) for item in comparable]
         neighbor_weights = [1.0 / (1.0 + distance) for distance in distances]
         total_neighbor_weight = sum(neighbor_weights)
         expected_quality = sum(
             weight * observed_rewards[item.experiment_id]
-            for weight, item in zip(neighbor_weights, comparable)
+            for weight, item in zip(neighbor_weights, comparable, strict=False)
         ) / total_neighbor_weight
         expected_map = sum(
             weight * float(item.metrics.get("map50_95", item.metrics[primary]))
-            for weight, item in zip(neighbor_weights, comparable)
+            for weight, item in zip(neighbor_weights, comparable, strict=False)
         ) / total_neighbor_weight
         expected_recall = sum(
             weight * float(item.metrics.get("recall", recall_default))
-            for weight, item in zip(neighbor_weights, comparable)
+            for weight, item in zip(neighbor_weights, comparable, strict=False)
         ) / total_neighbor_weight
         variance = sum(
             weight * (observed_rewards[item.experiment_id] - expected_quality) ** 2
-            for weight, item in zip(neighbor_weights, comparable)
+            for weight, item in zip(neighbor_weights, comparable, strict=False)
         ) / total_neighbor_weight
         nearest = min(distances)
         group_trials = sum(

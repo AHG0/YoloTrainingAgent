@@ -23,6 +23,7 @@ REQUEST_ID_HEADER = b"x-request-id"
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _DURATION_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
 request_id_context: ContextVar[str] = ContextVar("request_id", default="-")
+_LOGGER = logging.getLogger("gdsagent.observability")
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -215,7 +216,8 @@ def _domain_metrics() -> str:
             "gdsagent_training_jobs": training_job_store,
             "gdsagent_experiments": experiment_store,
         }
-    except Exception:
+    except Exception:  # noqa: BLE001
+        _LOGGER.warning("failed to read durable domain metrics for /metrics", exc_info=True)
         return "# HELP gdsagent_domain_metrics_available Whether durable domain metrics could be read.\n# TYPE gdsagent_domain_metrics_available gauge\ngdsagent_domain_metrics_available 0\n"
     lines = [
         "# HELP gdsagent_domain_metrics_available Whether durable domain metrics could be read.",

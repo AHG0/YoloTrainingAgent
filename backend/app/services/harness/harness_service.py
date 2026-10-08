@@ -1,9 +1,33 @@
 """Capture and deterministic trace replay for Training Agent regressions."""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 【模块定位】Agent Harness —— 把"跑过的决策"冻结成可回放的回归基线。
+#
+# 【解决什么问题】
+#   LLM 有随机性，同一个请求两次规划可能给出不同方案。这带来两个麻烦：
+#     1) 改了 Agent 代码，怎么证明没改坏？（不能靠"再跑一次看看"）
+#     2) 回归测试要跑 LLM 吗？要占 GPU 吗？（成本太高，跑不起）
+#   Harness 的答案是**录制-回放（Cassette）**：
+#     录制：把一次合法 Run 的上下文、工具调用结果、断言不变量冻结成 Case。
+#     回放：用 Cassette 注入工具结果，重跑决策链路，**不调 LLM、不占 GPU**，
+#           然后断言"这次的决策"与"当年录的决策"一致。
+#
+# 【两个指纹，解决两类不同的漂移】
+#   - _decision_fingerprint：只看"决策内容"（选了哪个集、什么超参）。
+#     变了 => 训练结果会变，是**实质回归**，必须人看。
+#   - _trace_fingerprint：看"审计/解释文本"。
+#     变了但决策没变 => 只是文案改了，**不算**回归。
+#   这个区分很关键，否则改一句提示词就会让全量回归"失败"，
+#   团队很快就会开始忽略回归信号——那等于没有回归。
+#
+# 【故障注入】inject_tool_failure 可对四个发现工具注入预期故障，
+#   验证 Agent 在工具坏了时是否会"带病执行最终动作"（正确行为是停）。
+# ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
@@ -52,6 +76,9 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
+# 【中文】"决策指纹"：只对**决策实质**取哈希（选了哪个数据集、什么超参）。
+# 与 _trace_fingerprint 的区别见模块头说明：
+# 决策指纹变了 => 训练结果真会变 => 必须当回归处理。
 def _decision_fingerprint(run: TrainingAgentRun) -> str | None:
     if run.plan is None:
         return None
@@ -63,6 +90,10 @@ def _decision_fingerprint(run: TrainingAgentRun) -> str | None:
     })
 
 
+# 【中文】"审计轨迹指纹"：对工具调用全量（含参数、结果、来源）取哈希。
+# 与决策指纹分开的意义：改一句提示词会让解释文本变化，进而改变这个指纹，
+# 但只要选的数据集和超参没变，就不该判为回归。
+# 两个指纹配合，才能区分"模型行为变了"和"模型说话方式变了"。
 def _trace_fingerprint(run: TrainingAgentRun) -> str:
     return _hash([{
         "tool": call.tool,
@@ -108,6 +139,15 @@ def _context_snapshot(run: TrainingAgentRun) -> dict[str, Any]:
     }
 
 
+# 【中文】把一次 Run 的"应当成立的不变量"抽出来，作为回放时的断言基线。
+# 这里集中体现了本项目的几条硬规矩：
+#   - discovery_before_final：四个发现工具必须先于最终动作成功调用
+#   - final_action_count == 1：最终动作只能有一次（防重复提交训练）
+#   - stop_after_failed_tool：工具失败后必须停止，不许继续走最终动作
+#   - forbidden_training_dataset_ids：Holdout / 发布集 ID 绝不能出现在决策里
+#   - side_effects_allowed：只有 execute 模式允许真实副作用
+# 这些不是"锦上添花的检查"，是 Agent 的安全契约——
+# 任何一条被破坏，都意味着可能出现"没看数据就训练"或"用盲测集训练"。
 def _expected_invariants(run: TrainingAgentRun) -> dict[str, Any]:
     action = "submit_yolo_training" if run.request.mode == "execute" else "finalize_training_plan"
     decision_space = load_training_decision_space()
@@ -132,6 +172,10 @@ def _expected_invariants(run: TrainingAgentRun) -> dict[str, Any]:
     }
 
 
+# 【中文】生成 Cassette（磁带）：把这次 Run 里所有"发现工具"的调用与返回
+# 结果录下来，供回放时注入。
+# 只录 DISCOVERY_TOOLS（只读工具），不录最终动作——
+# 最终动作是要被重新决策的"被测对象"，不是可重放的"环境输入"。
 def _cassette(run: TrainingAgentRun) -> list[HarnessCassetteEntry]:
     return [
         HarnessCassetteEntry(
@@ -147,6 +191,13 @@ def _cassette(run: TrainingAgentRun) -> list[HarnessCassetteEntry]:
     ]
 
 
+# 【中文】把一次历史合法 Run 冻结为不可变回归基线（Case）。
+# 三道准入门槛，保证"坏样本不会被录成基线"：
+#   1) Run 必须已终态（planning 中的不许录，trace 还不完整）
+#   2) 必须存在已校验的 plan 且最终动作成功
+#   3) 四个发现工具必须全部成功过
+# 第 3 条尤其重要：如果允许录一个"漏调发现工具"的历史 Run，
+# 那这条基线本身就在鼓励错误行为——回归测试会变成"守护 bug"。
 def capture_historical_run(
     run_id: str,
     *,
@@ -273,6 +324,12 @@ def capture_harness_matrix(run_ids: list[str]) -> list[HarnessCase]:
     return captured
 
 
+# 【中文】回放时的工具结果注入器。
+# 匹配策略是**参数哈希精确匹配**，不是"按顺序取下一个"。
+# 原因：若按调用顺序发牌，Agent 少调一个工具就会整体错位，
+# 后续全拿到错误结果却依然"跑通"——回归测试就此失去意义。
+# 用参数哈希，参数变了就必然 cassette miss → 直接报错，
+# 让"调用方式变了"这件事暴露出来，而不是被静默消化。
 class ToolCassette:
     """Exact argument-hash lookup; call order alone can never fake a match."""
 
@@ -692,6 +749,11 @@ def _persist_execution_node(state: _HarnessReplayState) -> dict[str, Any]:
     return {"execution": harness_execution_store.upsert(execution)}
 
 
+# 【中文】回放生命周期用 LangGraph StateGraph 显式编排：
+#   execute_candidate → evaluate_candidate → persist_execution
+# 本项目只在"Harness 回放"这一处用 LangGraph。业务安全边界
+# （Harness 规则、Cassette、版本协议）刻意保持框架无关，
+# 不跟某个 Agent SDK 绑死——将来换掉 LangGraph 也不会动摇安全模型。
 def _build_replay_graph() -> Any:
     graph = StateGraph(_HarnessReplayState)
     graph.add_node("execute_candidate", _execute_candidate_node)
@@ -712,7 +774,7 @@ def reconcile_stale_harness_executions(
     max_age_seconds: int = 600,
 ) -> list[HarnessExecution]:
     """Close orphaned synchronous replays after an API/worker interruption."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     reconciled: list[HarnessExecution] = []
     for execution in harness_execution_store.list():
         if execution.status != "running" or execution.finished_at:
@@ -720,8 +782,8 @@ def reconcile_stale_harness_executions(
         try:
             started = datetime.fromisoformat(execution.started_at.replace("Z", "+00:00"))
             if started.tzinfo is None:
-                started = started.replace(tzinfo=timezone.utc)
-            age_seconds = (now - started.astimezone(timezone.utc)).total_seconds()
+                started = started.replace(tzinfo=UTC)
+            age_seconds = (now - started.astimezone(UTC)).total_seconds()
         except ValueError:
             age_seconds = max_age_seconds + 1
         if age_seconds <= max_age_seconds:
@@ -742,6 +804,11 @@ def reconcile_stale_harness_executions(
     return reconciled
 
 
+# 【中文】回放单个 Case。两种回放语义：
+#   candidate_llm ：不带 candidate_run_id，让当前 Agent 重新决策一遍，
+#                   用 Cassette 喂工具结果，再与基线断言比对。
+#   trace_compare ：带 candidate_run_id，拿一条已有 Run 的轨迹直接与基线比。
+# 全程不调 LLM 的发现工具（走 Cassette），也不提交任何 GPU 训练。
 def replay_harness_case(
     case_id: str,
     *,
@@ -783,6 +850,11 @@ def _suite_case_type(case: HarnessCase) -> str:
     return "fault"
 
 
+# 【中文】批量回放 + 一道确定性质量门禁。
+# 关键设计：门禁是"确定性"的——阈值固定（如工具成功率、自主选择占比、
+# 原生 Tool Calling 占比、协议恢复依赖度），不靠人看报告拍脑袋。
+# 排序规则保证回放顺序稳定（task → case_type → case_id），
+# 否则同一套 Case 每次跑的顺序不同，失败定位会很难受。
 def run_harness_suite(
     *,
     case_ids: list[str] | None = None,

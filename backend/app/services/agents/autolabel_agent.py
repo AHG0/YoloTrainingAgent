@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from copy import deepcopy
@@ -55,6 +56,8 @@ from backend.app.stores import (
     batch_run_store,
     review_store,
 )
+
+_LOGGER = logging.getLogger("gdsagent.autolabel")
 
 _REGISTRY = get_model_registry()
 _AUTOLABEL_POLICY = _REGISTRY.policy(
@@ -105,8 +108,8 @@ def _image_dimensions(row: ManifestRow) -> tuple[int, int]:
         if path and path.exists():
             with Image.open(path) as image:
                 return image.size
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("failed to read image dimensions for %s; falling back to 1280x720", row.image_uri)
     return 1280, 720
 
 

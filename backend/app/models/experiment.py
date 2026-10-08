@@ -9,10 +9,6 @@ from backend.app.core.time import now_iso
 from backend.app.models.training import TrainingHyperParams
 
 
-def _now_iso() -> str:
-    return now_iso()
-
-
 class ExperimentBudget(BaseModel):
     max_rounds: int = Field(default=3, ge=1, le=20)
     max_total_epochs: int = Field(default=150, ge=1, le=2000)
@@ -51,8 +47,8 @@ class ExperimentRecord(BaseModel):
     stop_reason: str | None = None
     budget: ExperimentBudget = Field(default_factory=ExperimentBudget)
     evidence: dict[str, Any] = Field(default_factory=dict)
-    created_at: str = Field(default_factory=_now_iso)
-    updated_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
 
 
 class CampaignState(BaseModel):
@@ -73,8 +69,8 @@ class CampaignState(BaseModel):
     last_experiment_id: str | None = None
     next_action: Literal["launch", "wait", "release_review", "stop"] = "launch"
     stop_reason: str | None = None
-    created_at: str = Field(default_factory=_now_iso)
-    updated_at: str = Field(default_factory=_now_iso)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
 
 
 class ParameterEffectMemory(BaseModel):

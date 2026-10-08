@@ -4,9 +4,9 @@ import csv
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from pydantic import BaseModel, Field
 
@@ -14,10 +14,6 @@ from backend.app.core.config import settings
 from backend.app.core.time import now_compact, timestamp_iso
 from backend.app.models.autolabel import BatchRun, BatchSampleSummary
 from backend.app.stores import batch_run_store
-
-
-def _now_compact() -> str:
-    return now_compact()
 
 
 def _tail(text: str, limit: int = 4000) -> str:
@@ -39,7 +35,7 @@ class ExternalAutolabelToolConfig:
     python_executable: Path | None = None
 
     @classmethod
-    def from_settings(cls) -> "ExternalAutolabelToolConfig":
+    def from_settings(cls) -> ExternalAutolabelToolConfig:
         project_root = Path(settings.autolabel_tool_project_root)
         python_executable = (
             Path(settings.autolabel_tool_python_executable)
@@ -155,7 +151,7 @@ def _build_external_batch_run(
         for idx, row in enumerate(rows[:200])
     ]
 
-    started_at = timestamp_iso(run_root.stat().st_mtime) if run_root.exists() else _now_compact()
+    started_at = timestamp_iso(run_root.stat().st_mtime) if run_root.exists() else now_compact()
     return BatchRun(
         batch_id=batch_name,
         pipeline_id="external_autolabel_tool",
@@ -230,7 +226,7 @@ def build_external_autolabel_command(
     _require_existing(cfg.batch_script, "auto-label batch script")
     _require_existing(cfg.config_path, "auto-label config")
 
-    batch_name = request.batch_name or f"gds_leak_{_now_compact()}"
+    batch_name = request.batch_name or f"gds_leak_{now_compact()}"
     raw_images = Path(request.raw_images) if request.raw_images else cfg.default_raw_images
     raw_videos = Path(request.raw_videos) if request.raw_videos else cfg.default_raw_videos
     if raw_images is not None:
