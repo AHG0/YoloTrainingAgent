@@ -198,7 +198,7 @@ MySQL 应返回 `mysqld is alive`，Redis 应返回 `PONG`。如果提示找不�
 .\.venv\Scripts\python.exe -m alembic current
 ```
 
-`alembic current` 应显示 `20260716_0002 (head)`。所有环境都应设置 `DATABASE_AUTO_CREATE_SCHEMA=false`，由 `alembic upgrade head` 在应用导入前管理结构，避免物理表已经变化但迁移版本没有推进。
+`alembic current` 应显示 `20260719_0005 (head)`。所有环境都应设置 `DATABASE_AUTO_CREATE_SCHEMA=false`，由 `alembic upgrade head` 在应用导入前管理结构，避免物理表已经变化但迁移版本没有推进。
 
 ### 终端 3：启动 Celery Agent 控制 worker
 
@@ -546,9 +546,13 @@ Redis 曾中断或 worker 保留了失效连接。先确认 Redis 恢复，再�
 cd D:\Projects\GDSAgent
 .\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
 .\.venv\Scripts\python.exe -m ruff check backend
+.\.venv\Scripts\python.exe -m mypy backend/app
 .\.venv\Scripts\python.exe -m coverage run -m pytest -q
 .\.venv\Scripts\python.exe -m coverage report
+.\.venv\Scripts\python.exe -m pip_audit
 ```
+
+类型检查采用渐进式门禁：`pyproject.toml` 中维护带日期的存量欠账白名单，白名单外代码必须零错误；重构白名单内文件时同步清零并移出。依赖漏洞审计使用 `pip-audit`，发现漏洞时优先在 `requirements*.txt` 提升下限 pin 而不是豁免。
 
 校验数据库版本迁移（生产环境先备份数据库）：
 
@@ -560,7 +564,7 @@ cd D:\Projects\GDSAgent
 
 所有环境都设置 `DATABASE_AUTO_CREATE_SCHEMA=false`，由启动脚本或发布流水线先执行迁移，再启动 API 和 worker。不要在使用 Alembic 的数据库上启用运行时自动建表。
 
-从旧版“自动建表”升级的现有数据库，应先核对表结构与当前模型一致，再执行一次 `python -m alembic stamp head` 建立版本基线；不要对缺表或字段不一致的数据库直接 stamp。当前最新结构版本为 `20260716_0002`，包含 Harness 案例与执行证据表。
+从旧版“自动建表”升级的现有数据库，应先核对表结构与当前模型一致，再执行一次 `python -m alembic stamp head` 建立版本基线；不要对缺表或字段不一致的数据库直接 stamp。当前最新结构版本为 `20260719_0005`（核心 schema → Harness 案例 → Harness Revision → Tool Call 归因 → 分布式执行）。
 
 前端生产构建、资源预算和浏览器冒烟测试：
 
