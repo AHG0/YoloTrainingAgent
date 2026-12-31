@@ -108,13 +108,3 @@ class StructuredAnalysis(BaseModel):
     false_positive_possibility: str = Field(description="误报可能性分析")
     next_actions: list[str] = Field(description="建议处置步骤")
     missing_information: list[str] = Field(description="仍需人工确认的信息")
-
-
-class CriticReport(BaseModel):
-    """LLM-as-judge 自审输出，对齐 auto-label-project 的 crop_reviewer quality_check。"""
-
-    pass_check: bool = Field(description="是否通过自审")
-    evidence_aligned: bool = Field(description="结论是否落到知识库依据")
-    rule_aligned: bool = Field(description="结论是否照顾到规则命中")
-    issues: list[str] = Field(default_factory=list, description="发现的问题点")
-    suggested_fix: str = Field(default="", description="若不通过，给出整改方向")

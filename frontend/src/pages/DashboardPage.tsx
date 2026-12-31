@@ -12,6 +12,7 @@ import type { DatasetVersion, TrainerRuntime, TrainingJob } from "../types";
 import type { RequiredServiceState, ServiceControlAction, SystemOverviewSummary, SystemStatus } from "../types/system";
 import type { TrainingAgentRun, TrainingExperiment } from "../types/trainingAgent";
 import { BEIJING_TIME_ZONE, formatTime, StatusTag } from "./dashboardUtils";
+import { taskLabel } from "../lib/formatters";
 
 type Props = { onNavigate: (key: PageKey) => void };
 type Snapshot = {
@@ -805,23 +806,6 @@ function middleLabel(value: string, max: number): string {
   const available = Math.max(2, max - 1);
   const head = Math.ceil(available * 0.52);
   return `${value.slice(0, head)}…${value.slice(-(available - head))}`;
-}
-function taskLabel(value: string): string {
-  const labels: Record<string, string> = {
-    water_leak: "漏水检测",
-    person_detect: "人体检测",
-    person: "人体检测",
-    person_detection: "人体检测",
-    human: "人体检测",
-    sleep: "睡岗检测",
-    fall: "跌倒检测",
-    ppe: "防护装备检测",
-    custom: "自定义检测",
-    phone: "手机使用",
-    phone_use: "手机使用",
-    mobile_phone: "手机使用",
-  };
-  return labels[value] ?? value.replace(/_/g, " ");
 }
 function experimentDecisionLabel(value: string | null | undefined): string {
   return {

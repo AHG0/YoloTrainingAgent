@@ -31,8 +31,6 @@ export const NAVIGATION_GROUPS: NavigationGroup[] = [
   },
 ];
 
-export const PAGE_KEYS = NAVIGATION_GROUPS.flatMap((group) => group.items.map((item) => item.key));
-
 export const PAGE_PATHS: Record<PageKey, string> = {
   dashboard: "/dashboard",
   chat: "/chat",

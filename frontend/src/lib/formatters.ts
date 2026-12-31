@@ -1,5 +1,24 @@
 export const BEIJING_TIME_ZONE = "Asia/Shanghai";
 
+const TASK_LABELS: Record<string, string> = {
+  water_leak: "漏水检测",
+  person_detect: "人体检测",
+  person: "人体检测",
+  person_detection: "人体检测",
+  human: "人体检测",
+  sleep: "睡岗检测",
+  fall: "跌倒检测",
+  ppe: "防护装备检测",
+  custom: "自定义检测",
+  phone: "手机使用",
+  phone_use: "手机使用",
+  mobile_phone: "手机使用",
+};
+
+export function taskLabel(value: string): string {
+  return TASK_LABELS[value] ?? value.replace(/_/g, " ");
+}
+
 export function formatTime(value: string | null | undefined): string {
   if (!value) return "-";
   const date = new Date(value);

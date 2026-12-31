@@ -4,6 +4,7 @@ import { Box, Cpu, Download, FileBox, Play, RefreshCw, Rocket, RotateCcw, Scroll
 import { datasetApi, systemApi, trainerApi } from "../api";
 import type { DatasetVersion, SystemStatus, TrainingJob, TrainerRuntime } from "../types";
 import { compactId, formatTime, normalizeTrainingLogs, StatusTag } from "./dashboardUtils";
+import { taskLabel } from "../lib/formatters";
 
 type SubmitValues = { dataset_id: string; base_model?: string; epochs?: number; imgsz?: number; batch?: number; device?: string };
 const APPROVED_WEIGHTS = ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt", "yolov8n.pt", "yolov8s.pt", "yolov8m.pt"];
@@ -257,4 +258,3 @@ function isResumable(j: TrainingJob) { return j.status === "failed" && j.progres
 function metric(m: Record<string, number>, keys: string[]) { const v = keys.map((key) => m[key]).find((value) => value != null); return v == null ? "-" : `${(v * 100).toFixed(1)}%`; }
 function duration(ms: number) { if (!ms) return "-"; if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))} 秒`; const min = Math.round(ms / 60000); return min >= 60 ? `${(min / 60).toFixed(1)} 小时` : `${min} 分钟`; }
 function executionBackendLabel(value: string | null | undefined) { return ({ celery: "持久训练队列", local: "本机执行", thread: "本机执行" } as Record<string, string>)[value ?? ""] ?? "-"; }
-function taskLabel(value: string) { return ({ water_leak: "漏水检测", person_detect: "人体检测", person: "人体检测", person_detection: "人体检测", human: "人体检测", sleep: "睡岗检测", fall: "跌倒检测", ppe: "防护装备检测", custom: "自定义检测", phone: "手机使用检测", phone_use: "手机使用检测", mobile_phone: "手机使用检测" } as Record<string, string>)[value] ?? value.replace(/_/g, " "); }

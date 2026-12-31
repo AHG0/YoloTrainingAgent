@@ -1461,7 +1461,6 @@ def analyze_training_job(job: TrainingJob) -> TrainingResultAnalysis:
     )
 
 
-_APPROVED_YOLO_WEIGHTS = set(load_training_decision_space().parameters["base_weights"].values)
 _REQUIRED_TRAINING_DISCOVERY = tuple(load_training_decision_space().required_discovery_tools)
 
 

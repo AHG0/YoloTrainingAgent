@@ -23,7 +23,7 @@ export class ApiError extends Error {
   }
 }
 
-export const apiClient = axios.create({
+const apiClient = axios.create({
   baseURL: API_BASE_URL,
   timeout: 60_000,
   headers: { Accept: "application/json" },
@@ -129,13 +129,4 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     const message = formatApiDetail(detailFromPayload(payload), fallback);
     throw new ApiError(status, message, payload, error.code);
   }
-}
-
-export function resolveImageUrl(imageUrl: string | null | undefined): string | undefined {
-  if (!imageUrl) return undefined;
-  if (/^(?:https?:|data:|blob:)/i.test(imageUrl)) return imageUrl;
-  if (imageUrl.startsWith("/uploads/") || imageUrl.startsWith("/data/")) {
-    return `${API_BASE_URL}${imageUrl}`;
-  }
-  return imageUrl;
 }

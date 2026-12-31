@@ -51,14 +51,6 @@ def get_client() -> Any | None:
     return _CLIENT
 
 
-def reset_client() -> None:
-    """Flush and drop the cached client (used by tests and CLI shutdown)."""
-    global _CLIENT
-    if _CLIENT is not None:
-        _CLIENT.flush()
-    _CLIENT = None
-
-
 def trace_id_for(seed: str) -> str:
     """Same deterministic 32-hex trace id algorithm as Langfuse, without SDK."""
     return sha256(seed.encode("utf-8")).digest()[:16].hex()
