@@ -141,8 +141,8 @@ export function DashboardPage({ onNavigate }: Props) {
   }, [load]);
 
   const activeRun = data.agentRuns.find((run) => {
-    if (!['planning', 'submitted'].includes(run.status)) return false;
-    if (run.status === "planning") return true;
+    if (!["planning", "executing", "submitted"].includes(run.status)) return false;
+    if (run.status === "planning" || run.status === "executing") return true;
     const linkedJob = run.job_id ? data.jobs.find((job) => job.job_id === run.job_id) : null;
     return !linkedJob || ["pending", "running"].includes(linkedJob.status);
   }) ?? null;
@@ -273,15 +273,15 @@ export function DashboardPage({ onNavigate }: Props) {
     [data.jobs, summary],
   );
 
-  const attentionItems = useMemo(() => [
-    ...(submissionFailureCount ? [{ label: `${submissionFailureCount} 个任务在训练启动前失败，请检查队列或依赖服务`, page: "trainer" as PageKey, tone: "warning" }] : []),
-    ...(resumableJobCount ? [{ label: `${resumableJobCount} 个训练任务可从断点恢复`, page: "training-agent" as PageKey, tone: "error" }] : []),
-    ...(missingRecordLinks ? [{ label: `${missingRecordLinks} 条历史记录缺少关联的真实任务或实验`, page: "trainer" as PageKey, tone: "warning" }] : []),
-    ...((data.summaryAgeSeconds ?? 0) > 30 ? [{ label: `汇总指标已缓存 ${Math.round(data.summaryAgeSeconds ?? 0)} 秒，后台正在刷新`, page: "dashboard" as PageKey, tone: "warning" }] : []),
-    ...(data.systemStatus && !data.systemStatus.autonomous_training_ready ? [{ label: `${data.systemStatus.total_count - data.systemStatus.healthy_count} 个必需服务未就绪`, page: "dashboard" as PageKey, tone: "error" }] : []),
-    ...(!data.systemStatus && data.loadedAt ? [{ label: "无法读取必需服务状态，请重启后端", page: "dashboard" as PageKey, tone: "error" }] : []),
-    ...(data.runtime && !data.runtime.cuda_available ? [{ label: "CUDA 当前不可用，真实训练将无法启动", page: "trainer" as PageKey, tone: "error" }] : []),
-    ...(!trainingReady.length ? [{ label: "没有可直接使用的数据集，暂时无法开始自主训练", page: "training-agent" as PageKey, tone: "warning" }] : []),
+  const attentionItems = useMemo<Array<{ label: string; page: PageKey; tone: "warning" | "error" }>>(() => [
+    ...(submissionFailureCount ? [{ label: `${submissionFailureCount} 个任务在训练启动前失败，请检查队列或依赖服务`, page: "trainer" as const, tone: "warning" as const }] : []),
+    ...(resumableJobCount ? [{ label: `${resumableJobCount} 个训练任务可从断点恢复`, page: "trainer" as const, tone: "error" as const }] : []),
+    ...(missingRecordLinks ? [{ label: `${missingRecordLinks} 条历史记录缺少关联的真实任务或实验`, page: "trainer" as const, tone: "warning" as const }] : []),
+    ...((data.summaryAgeSeconds ?? 0) > 30 ? [{ label: `汇总指标已缓存 ${Math.round(data.summaryAgeSeconds ?? 0)} 秒，后台正在刷新`, page: "dashboard" as const, tone: "warning" as const }] : []),
+    ...(data.systemStatus && !data.systemStatus.autonomous_training_ready ? [{ label: `${data.systemStatus.total_count - data.systemStatus.healthy_count} 个必需服务未就绪`, page: "dashboard" as const, tone: "error" as const }] : []),
+    ...(!data.systemStatus && data.loadedAt ? [{ label: "无法读取必需服务状态，请重启后端", page: "dashboard" as const, tone: "error" as const }] : []),
+    ...(data.runtime && !data.runtime.cuda_available ? [{ label: "CUDA 当前不可用，真实训练将无法启动", page: "trainer" as const, tone: "error" as const }] : []),
+    ...(!trainingReady.length ? [{ label: "没有可直接使用的数据集，暂时无法开始自主训练", page: "agent-run" as const, tone: "warning" as const }] : []),
   ], [data.loadedAt, data.runtime?.cuda_available, data.summaryAgeSeconds, data.systemStatus, missingRecordLinks, resumableJobCount, submissionFailureCount, trainingReady.length]);
 
   return <div className="page dashboard-v2 agent-ops-dashboard" aria-busy={loading}>
@@ -511,7 +511,7 @@ export function DashboardPage({ onNavigate }: Props) {
       <Col xs={24} xl={16}>
       <Card className="agent-fill-card agent-history-card" title="最近自主训练">
           <Table size="small" pagination={false} rowKey="run_id" scroll={{ x: 870 }} dataSource={data.agentRuns.slice(0, 8)} columns={[
-            { title: "任务", dataIndex: ["request", "task"], width: 110 },
+            { title: "任务", dataIndex: ["request", "task"], width: 110, render: (value: string) => taskLabel(value) },
             { title: "数据集", width: 180, ellipsis: true, render: (_v, run: TrainingAgentRun) => run.plan?.dataset.dataset_id ?? run.request.dataset_id ?? "-" },
             { title: "模型", width: 120, render: (_v, run: TrainingAgentRun) => String(run.plan?.hyper_params.base_weights ?? "-") },
             { title: "状态", dataIndex: "status", width: 100, render: (_value, run: TrainingAgentRun) => <AgentRunStatusTag value={alignedAgentRunStatus(run, data.jobs, data.experiments)} /> },
@@ -809,9 +809,14 @@ function middleLabel(value: string, max: number): string {
 function taskLabel(value: string): string {
   const labels: Record<string, string> = {
     water_leak: "漏水检测",
+    person_detect: "人体检测",
     person: "人体检测",
     person_detection: "人体检测",
     human: "人体检测",
+    sleep: "睡岗检测",
+    fall: "跌倒检测",
+    ppe: "防护装备检测",
+    custom: "自定义检测",
     phone: "手机使用",
     phone_use: "手机使用",
     mobile_phone: "手机使用",

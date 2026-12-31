@@ -74,6 +74,8 @@ ignore = ["E501"]
 [tool.ruff.lint.per-file-ignores]
 # FastAPI 依赖注入的惯用写法就是在参数默认值里调用 File()/Depends()。
 "backend/app/api/routes/*" = ["B008"]
+# 独立脚本需先把仓库根目录加入 sys.path 再导入 backend.*，导入顺序上晚于该语句是刻意为之。
+"scripts/*.py" = ["E402"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["backend"]

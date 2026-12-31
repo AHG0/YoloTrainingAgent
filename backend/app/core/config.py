@@ -22,8 +22,8 @@ class Settings(BaseSettings):
     knowledge_base_path: str = "./data/knowledge_base"
     rag_top_k: int = 3
     company_leak_dataset_path: str = "D:/Projects/datasets/leak_packages"
-    public_water_leak_yolo_root: str = "D:/Projects/datasets/water leakage.v4i.yolo26"
-    public_water_leak_data_yaml: str = "D:/Projects/datasets/water leakage.v4i.yolo26/data.yaml"
+    public_water_leak_yolo_root: str = "D:/Projects/datasets/gds_standing_water/raw_sources/water leakage.v4i.yolo26"
+    public_water_leak_data_yaml: str = "D:/Projects/datasets/gds_standing_water/raw_sources/water leakage.v4i.yolo26/data.yaml"
     autolabel_tool_project_root: str = "D:/Projects/auto-label-project"
     autolabel_tool_config_path: str = "configs/autolabel.yaml"
     autolabel_tool_batch_script: str = "scripts/run_batch.ps1"
@@ -62,6 +62,15 @@ class Settings(BaseSettings):
     database_max_overflow: int = Field(default=20, ge=0, le=200)
     database_pool_recycle_seconds: int = Field(default=1800, ge=60, le=86400)
     database_pool_timeout_seconds: int = Field(default=15, ge=1, le=120)
+    # Agent evaluation: local keyless traces are always available by default;
+    # Langfuse upload is optional and only activates when keys are supplied.
+    local_trace_enabled: bool = True
+    local_trace_dir: str = "data/agent_shared/local_traces"
+    langfuse_enabled: bool = False
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_environment: str = "development"
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":

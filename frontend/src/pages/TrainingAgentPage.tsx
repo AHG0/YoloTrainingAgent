@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Alert, App as AntApp, Button } from "antd";
 
 import { trainerApi, trainingAgentApi } from "../api";
@@ -12,12 +13,17 @@ import { TrainingValidationWorkspace } from "../components/training-agent/Traini
 import { TrainingRunWorkspace } from "../components/training-agent/TrainingRunWorkspace";
 export function TrainingAgentPage({ workspace, onNavigate }: {
   workspace: TrainingAgentWorkspace;
-  onNavigate: (page: PageKey) => void;
+  onNavigate: (page: PageKey, options?: { runId?: string }) => void;
 }) {
   const { message } = AntApp.useApp();
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  // ?run=<run_id> deep-links a specific run so opening "运行详情" from a chat
+  // conversation lands on that run and stays shareable across reloads.
+  const runParam = searchParams.get("run");
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(runParam);
   const [submitting, setSubmitting] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [deciding, setDeciding] = useState(false);
   const { state: runSession, dispatch: dispatchRunSession } = useTrainingRunSession();
   const liveStages = runSession.stages;
   const liveTools = runSession.tools;
@@ -35,6 +41,19 @@ export function TrainingAgentPage({ workspace, onNavigate }: {
 
   useEffect(() => () => streamAbortRef.current?.abort(), []);
 
+  const syncRunParam = (runId: string | null) => {
+    const next = new URLSearchParams(searchParams);
+    if (runId) next.set("run", runId);
+    else next.delete("run");
+    setSearchParams(next, { replace: true });
+  };
+
+  useEffect(() => {
+    if (!runParam || runParam === selectedRunId) return;
+    setSelectedRunId(runParam);
+    dispatchRunSession({ type: "reset" });
+  }, [runParam, selectedRunId, dispatchRunSession]);
+
   useEffect(() => {
     if (workspace === "results" && !selectedRunId && runs.length) {
       setSelectedRunId(runs[0].run_id);
@@ -47,6 +66,7 @@ export function TrainingAgentPage({ workspace, onNavigate }: {
     streamAbortRef.current = streamController;
     setSubmitting(true);
     setSelectedRunId(null);
+    syncRunParam(null);
     dispatchRunSession({ type: "reset" });
     try {
       const run = await trainingAgentApi.stream(values, {
@@ -72,12 +92,17 @@ export function TrainingAgentPage({ workspace, onNavigate }: {
       }, streamController.signal);
       cacheRun(run);
       setSelectedRunId(run.run_id);
+      syncRunParam(run.run_id);
       if (run.status === "failed") {
         message.error(run.error ?? "自主训练执行失败");
         await refreshRuns();
         return;
       }
-      message.success(values.mode === "execute" ? "训练任务已提交" : "训练方案已生成");
+      if (run.status === "awaiting_approval") {
+        message.info("训练方案已生成并通过校验，请在运行详情中审批后进入 execute 阶段");
+      } else {
+        message.success(values.mode === "execute" ? "训练任务已提交" : "训练方案已生成");
+      }
       await refreshRuns();
     } catch (error) {
       const detail = error instanceof Error ? error.message : "自主训练执行失败";
@@ -117,8 +142,27 @@ export function TrainingAgentPage({ workspace, onNavigate }: {
     }
   };
 
+  const decideSelected = async (decision: "approve" | "reject") => {
+    if (!selected || deciding) return;
+    setDeciding(true);
+    try {
+      const updated = await trainingAgentApi.decideApproval(selected.run_id, decision);
+      cacheRun(updated);
+      await refreshRuns();
+      message.success(decision === "approve" ? "审批通过，已进入 execute 阶段" : "已拒绝进入 execute 阶段");
+      if (decision === "approve") {
+        window.setTimeout(() => { void refreshSelectedData(); }, 1_500);
+      }
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "审批操作失败");
+    } finally {
+      setDeciding(false);
+    }
+  };
+
   const selectRun = (run: TrainingAgentRun) => {
     setSelectedRunId(run.run_id);
+    syncRunParam(run.run_id);
     dispatchRunSession({ type: "reset" });
   };
 
@@ -126,6 +170,7 @@ export function TrainingAgentPage({ workspace, onNavigate }: {
   // training job has reached a terminal state, it must not lock the form for
   // the next experiment.
   const selectedRunActive = selected?.status === "planning"
+    || selected?.status === "executing"
     || (selected?.status === "submitted" && Boolean(job && ["pending", "running"].includes(job.status)));
 
   return (
@@ -147,13 +192,15 @@ export function TrainingAgentPage({ workspace, onNavigate }: {
           liveReasoning={liveReasoning}
           submitting={submitting}
           resuming={resuming}
+          deciding={deciding}
           submitError={submitError}
           jobLoadError={jobLoadError}
           configLocked={submitting || selectedRunActive}
           onSubmit={submit}
           onRefresh={refreshSelected}
           onResume={resumeSelected}
-          onOpenResults={() => onNavigate("experiments")}
+          onDecide={(decision) => void decideSelected(decision)}
+          onOpenResults={() => onNavigate("experiments", selected ? { runId: selected.run_id } : undefined)}
         />
       ) : workspace === "results" ? (
         <TrainingResultsWorkspace

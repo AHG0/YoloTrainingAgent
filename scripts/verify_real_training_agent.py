@@ -24,6 +24,7 @@ def main() -> None:
         objective="Run a minimal real acceptance training and verify YOLO artifacts and metrics.",
         dataset_id="ds_water_leak_real_acceptance",
         mode="execute",
+        approval_policy="auto",
         dry_run=False,
         use_llm_planner=True,
         constraints=TrainingAgentConstraints(

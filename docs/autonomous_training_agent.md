@@ -14,9 +14,39 @@ Agent 在完成计划前必须调用四个发现工具：
 之后根据运行模式调用：
 
 - `mode=plan`：调用 `finalize_training_plan`，只保存计划；
-- `mode=execute`：调用 `submit_yolo_training`，预占预算并提交持久训练任务。
+- `mode=execute`：调用 `submit_yolo_training`，预占预算；默认不会立即提交训练，而是先经过 plan → execute 的人工审批闸门。
+
+### 1.1 分阶段审批（plan → execute）
+
+每次 Run 明确分为两个阶段：
+
+- `phase=plan`：只读发现和方案生成，不创建实验、不导出数据、不提交训练；
+- `phase=execute`：创建实验、导出数据集、提交训练任务并进入评估。
+
+`mode=plan` 只完成 plan 阶段并停在 `planned`。`mode=execute` 默认 `approval_policy=manual`，plan 阶段结束后进入 `awaiting_approval`，同时冻结 `plan` 与 `approval(stage=execute, status=pending)`，并通过 SSE `approval_required` 事件和 Run 字段对外暴露。人工通过 `POST /api/training-agent/runs/{run_id}/approval` 决策：
+
+- `decision=approve`：审批记录变为 `approved`，Run 进入 `executing` 并投递 `agent.control` 队列的 `gdsagent.resume_training_agent_task` 执行 execute 阶段；该阶段只使用已冻结的 plan，不会重新调用 LLM 规划；
+- `decision=reject`：Run 进入 `rejected`，不创建实验、不导出数据、不提交训练，也不占用 GPU 预算。
+
+处于 `planned` 的 Run 事后也可以通过同一接口批准进入 execute 阶段，因此可以先 plan、人工审核、再 execute。`approval_policy=auto` 仅用于受限自动编排（Benchmark 与同步验收脚本），仍会记录 `decided_by=policy:auto` 的审批记录供审计。execute 阶段对重复投递幂等（已有 `job_id` 直接返回），不会重复提交训练。
+
+### 1.2 会话记忆（thread conversation memory）
+
+聊天页不再每次从零开始：每条 Run 通过 `thread_id` 归属到一个会话线程（缺省时沿用 `campaign_id`，历史 Run 无需迁移即可被懒加载归并）。线程与消息分别保存在 `training_agent_threads` / `training_agent_messages`，可通过以下接口读取：
+
+- `GET /api/training-agent/threads`：按最近更新时间返回线程列表（标题、任务、轮数、消息数、最近状态）；
+- `GET /api/training-agent/threads/{thread_id}`：返回线程元数据、按时间排序的 `messages` 和归属该线程的 `runs`。
+
+每个线程保存两类消息：
+
+- 用户消息：`objective` 以及任务、模式、数据集等结构化线索；
+- 助手消息：由 Run 状态确定性生成的摘要，包含冻结方案的完整关键参数（数据集、权重、epochs、imgsz、batch、lr0、patience）、当前阶段（仅规划 / 等待审批 / 已拒绝 / 已提交 / 已完成 / 失败）以及开发验证集复盘指标。
+
+规划时，后端只向 LLM 注入有界视图：最近 12 条消息 + 较早消息的滚动摘要（`rolling_summary`，单行截断、条数与总长度封顶），并排除当前 Run 自身的 user 消息；该视图同时出现在原生工具循环的初始上下文、JSON 契约与证据恢复提示以及 `list_training_history` 的工具结果中。它是只读上下文：不替代工具证据、不绕过决策空间校验，也不读取盲测发布 Holdout。超过保留窗口的历史会在下一次同步时折叠进 `summary`，用于控制长对话的 prompt 体积。
 
 LLM 可以一次返回数据集、权重、Epoch、Batch、图像尺寸、学习率、Patience、优化器、权重衰减、预热轮数、冻结层数和增强策略等完整配置，不要求每轮只改一个参数组。所有字段都来自版本化决策空间；未知字段、越界值和不满足关联规则的组合会在提交训练前被拒绝。
+
+原生工具循环由模型驱动：每轮由模型决定调用哪些只读工具及其参数，发现工具可以分多轮补齐，最多允许 10 轮决策。若某次工具调用因未知工具名、参数未通过决策空间校验、发现未完成就提前调用最终动作、数据集不可训练或 Campaign Epoch 预算超限而被拒绝，后端会把结构化错误与修正提示作为 `ToolMessage` 回传，模型可在同一 Run 内修正后重试；整次 Run 最多容忍 3 次可恢复失败，每次失败尝试都会留下 `outcome=failed` 的工具记录和一条 `training_agent_tool_recovery` 审计记录。安全边界（未批准权重 allowlist）与环境/IO 故障仍然立即终止，不会交由模型重试。
 
 历史记忆会把相同配置（忽略训练 Seed 和设备放置）聚合为多种子均值、标准差、置信惩罚、平均 GPU 小时和单位 GPU 小时指标。LLM 先生成完整参数，后端证据重排器再执行以下策略：
 
@@ -88,7 +118,7 @@ Campaign 推进具有幂等保护。重复 Celery 消息会复用已有下一轮
 - 审查失败不会把已经成功的真实训练任务改成失败；
 - 训练、Holdout 评估或下一轮提交失败会立即停止 Campaign。
 
-默认训练规划模型由 `.env` 的 `TRAINING_AGENT_LLM_MODEL` 指定，当前模板为 `qwen3:4b`。无论使用哪个模型，都不能绕过服务端规则。
+默认训练规划模型由 `.env` 的 `TRAINING_AGENT_LLM_MODEL` 指定，当前模板为 `qwen3:8b`，通过 `tool_call_mode: native_tools` 由模型自主驱动最多 10 轮只读发现与最终动作工具调用，并支持有界的工具错误自愈。算力受限时可在 `configs/agent.yaml` 切回 `json_contract`（配合 `qwen3:4b`）使用受控单次 JSON 决策。无论使用哪个模型，都不能绕过服务端规则。
 
 ## 7. 状态与历史接口
 
@@ -97,7 +127,10 @@ POST /api/training-agent/runs
 POST /api/training-agent/runs/stream
 GET  /api/training-agent/runs
 GET  /api/training-agent/runs/{run_id}
+POST /api/training-agent/runs/{run_id}/approval
 GET  /api/training-agent/runs/{run_id}/events?cursor={cursor}
+GET  /api/training-agent/threads
+GET  /api/training-agent/threads/{thread_id}
 GET  /api/training-agent/experiments
 GET  /api/training-agent/experiments/{experiment_id}
 GET  /api/training-agent/experiments/best
@@ -142,4 +175,4 @@ Run 先写入事实库再进入 `agent.control` 队列。流式界面只订阅 R
 }
 ```
 
-执行真实训练时，将 `mode` 改为 `execute`，并传入可训练的 `dataset_id` 与冻结的 `holdout_dataset_id`。完整启动要求见 [`../README.md`](../README.md)。
+执行真实训练时，将 `mode` 改为 `execute`（默认 `approval_policy=manual`），并传入可训练的 `dataset_id` 与冻结的 `holdout_dataset_id`。Run 会先停在 `awaiting_approval`，调用 `POST /api/training-agent/runs/{run_id}/approval` 传入 `{"decision":"approve"}` 后才进入 execute 阶段；拒绝则传入 `{"decision":"reject"}`。完整启动要求见 [`../README.md`](../README.md)。

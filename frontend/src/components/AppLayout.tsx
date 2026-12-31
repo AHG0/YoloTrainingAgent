@@ -104,7 +104,7 @@ export function AppLayout({ current, pendingReviews, onNavigate, topbarActions, 
           {topbarActions && <div className="topbar__actions">{topbarActions}</div>}
         </header>
         <div
-          className={`workspace__body${["agent-run", "experiments", "benchmarks"].includes(current) ? " workspace__body--training-agent" : ""}${current === "dashboard" ? " workspace__body--dashboard" : ""}${current === "trainer" || current === "eval-report" ? " workspace__body--model-assets" : ""}`}
+          className={`workspace__body${["agent-run", "experiments", "benchmarks"].includes(current) ? " workspace__body--training-agent" : ""}${current === "dashboard" ? " workspace__body--dashboard" : ""}${current === "trainer" || current === "eval-report" ? " workspace__body--model-assets" : ""}${current === "chat" ? " workspace__body--chat" : ""}`}
         >
           {children}
         </div>

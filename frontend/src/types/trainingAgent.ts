@@ -1,9 +1,11 @@
 export type TrainingAgentRequest = {
   task: "person_detect" | "water_leak" | "sleep" | "fall" | "ppe" | "custom";
   campaign_id?: string;
+  thread_id?: string;
   objective: string;
   dataset_id?: string;
   mode: "plan" | "execute";
+  approval_policy?: "manual" | "auto";
   use_llm_planner: boolean;
   constraints: {
     max_epochs: number;
@@ -16,6 +18,7 @@ export type TrainingAgentRequest = {
   development_dataset_id?: string;
   release_holdout_dataset_id?: string;
   evaluation_protocol?: "auto" | "legacy_locked_holdout" | "separated_v2";
+  planner_strategy?: "agent" | "fixed" | "optuna_tpe";
   baseline_experiment_id?: string;
   experiment_budget?: {
     max_rounds: number;
@@ -46,10 +49,53 @@ export type TrainingDecisionSpace = {
   safeguards: string[];
 };
 
+export type TrainingAgentApproval = {
+  approval_id: string;
+  stage: "execute";
+  status: "pending" | "approved" | "rejected";
+  requested_at: string;
+  decided_at?: string | null;
+  decided_by?: string | null;
+  note?: string;
+};
+
+export type TrainingAgentThread = {
+  thread_id: string;
+  title: string;
+  task: string;
+  created_at: string;
+  updated_at: string;
+  last_run_id?: string | null;
+  last_status?: string | null;
+  run_ids?: string[];
+  run_count: number;
+  message_count: number;
+  summary?: string;
+  summarized_message_count?: number;
+};
+
+export type TrainingAgentMessage = {
+  message_id: string;
+  thread_id: string;
+  role: "user" | "assistant";
+  content: string;
+  run_id?: string | null;
+  created_at: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type TrainingAgentThreadDetail = {
+  thread: TrainingAgentThread;
+  messages: TrainingAgentMessage[];
+  runs: TrainingAgentRun[];
+};
+
 export type TrainingAgentRun = {
   run_id: string;
-  status: "planning" | "planned" | "submitted" | "completed" | "failed";
+  status: "planning" | "planned" | "awaiting_approval" | "executing" | "rejected" | "submitted" | "completed" | "failed";
   request: TrainingAgentRequest;
+  phase?: "plan" | "execute";
+  approval?: TrainingAgentApproval | null;
   job_id?: string;
   experiment_id?: string;
   error?: string;

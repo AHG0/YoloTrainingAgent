@@ -713,6 +713,9 @@ def advance_benchmark(
             ),
             dataset_id=benchmark.request.dataset_id,
             mode="execute",
+            # Benchmarks are an explicitly bounded batch approved by the
+            # operator; each trial still records an audited policy approval.
+            approval_policy="auto",
             use_llm_planner=use_llm,
             constraints=TrainingAgentConstraints(
                 max_epochs=per_round_epochs,

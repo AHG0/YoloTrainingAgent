@@ -31,20 +31,22 @@ llms:
       use_response_format: false
     ollama_qwen3_8b_training:
       provider: ollama
-      model_name: ${TRAINING_AGENT_LLM_MODEL:-qwen3:4b}
-      # qwen3:4b does not emit native tool_calls reliably in the measured
-      # benchmark. Mandatory read-only discovery is scheduler-controlled, then
-      # one schema-constrained JSON decision avoids a wasted native-tool turn.
-      tool_call_mode: json_contract
+      model_name: ${TRAINING_AGENT_LLM_MODEL:-qwen3:8b}
+      # qwen3:8b emits native tool_calls reliably on the local benchmark, so the
+      # planner drives its own bounded multi-turn discovery loop (up to 8 turns)
+      # before the final action tool. Set tool_call_mode=json_contract if a
+      # smaller model must fall back to scheduler-controlled discovery.
+      tool_call_mode: native_tools
       credential_ref: ollama_local
       temperature: 0.0
-      # qwen3:4b 可能先生成简短决策再发出 tool_call；过小上限会在调用前截断。
-      max_tokens: 1536
-      request_timeout_seconds: 90
+      # Multi-turn tool calls plus Chinese rationale need headroom.
+      max_tokens: 2048
+      # 本地 8B 模型冷加载可能超过 90s；保持 keep_alive=0s 释放显存，用更长超时覆盖冷启动。
+      request_timeout_seconds: 240
       # 规划阶段允许 Ollama 自动使用 GPU；每次调用后立即释放显存，避免与 YOLO 训练争抢。
       keep_alive: 0s
       reasoning: false
-      num_ctx: 4096
+      num_ctx: 8192
     qwen397b_openai_compatible:
       provider: openai_compatible
       model_name: ${QWEN397B_MODEL:-aios-smart-eye-vlm}
@@ -148,13 +150,14 @@ policies:
 
   datasets:
     company_leak_root: D:\Projects\datasets\leak_packages
-    public_water_leak_yolo_root: D:\Projects\datasets\water leakage.v4i.yolo26
-    public_water_leak_data_yaml: D:\Projects\datasets\water leakage.v4i.yolo26\data.yaml
+    public_water_leak_yolo_root: D:\Projects\datasets\gds_standing_water\raw_sources\water leakage.v4i.yolo26
+    public_water_leak_data_yaml: D:\Projects\datasets\gds_standing_water\raw_sources\water leakage.v4i.yolo26\data.yaml
 
   model_eval:
     # 错误聚类的简易桶
     cluster_dimensions: [alarm_type, error_type]
-    metric_promote_thresholds:
-      map50_delta: 0.01
-      image_level_fp_rate_delta: -0.005
+    deployment_gate:
+      min_candidate_map50_95: 0.05
+      max_relative_map_drop: 0.20
+      severe_relative_map_drop: 0.40
     report_dir: data/agent_shared/model_eval_reports

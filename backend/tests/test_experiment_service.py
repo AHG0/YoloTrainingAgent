@@ -326,3 +326,58 @@ def test_experiment_history_api(monkeypatch, tmp_path: Path):
     assert listing.status_code == 200 and listing.json()[0]["experiment_id"] == "api_exp"
     assert best.status_code == 200 and best.json()["metrics"]["map50_95"] == 0.3
     assert detail.status_code == 200
+
+
+def test_separated_v2_blocks_train_development_leakage(tmp_path: Path, stores):
+    datasets, _ = stores
+
+    def make_dataset(ds_id: str, seed: int, *, role: str, blind: bool = False) -> DatasetVersion:
+        root = tmp_path / ds_id
+        images = root / "images" / "train"
+        labels = root / "labels" / "train"
+        images.mkdir(parents=True)
+        labels.mkdir(parents=True)
+        for index in range(2):
+            (images / f"{index}.jpg").write_bytes(bytes([seed, index]) * 64)
+            (labels / f"{index}.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+        yaml_file = root / "data.yaml"
+        yaml_file.write_text(
+            "\n".join([
+                f"path: {root.as_posix()}",
+                "train: images/train",
+                "val: images/train",
+                "nc: 1",
+                "names:",
+                "- Standing Water",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        return DatasetVersion(
+            dataset_id=ds_id,
+            task="water_leak",
+            source_type="external_yolo",
+            purpose="training" if role == "none" else "holdout",
+            evaluation_role=role,
+            blind=blind,
+            source_uri=str(root),
+            data_yaml_path=str(yaml_file),
+            sample_count=2,
+            manifest_hash=f"hash-{ds_id}-{tmp_path.name}",
+            classes=["Standing Water"],
+            is_holdout_locked=role != "none",
+        )
+
+    train = datasets.upsert(make_dataset("train_ds", 1, role="none"))
+    # 与训练集字节完全相同的开发集：必须被判为泄漏
+    dev = datasets.upsert(make_dataset("dev_ds", 1, role="development"))
+    release = datasets.upsert(make_dataset("release_ds", 9, role="release", blind=True))
+    req = request(
+        holdout_dataset_id=dev.dataset_id,
+        evaluation_protocol="separated_v2",
+        development_dataset_id=dev.dataset_id,
+        release_holdout_dataset_id=release.dataset_id,
+    )
+
+    with pytest.raises(ValueError, match="separated evaluation leakage check did not pass"):
+        experiment_service.validate_experiment_policy(req, train, TrainingHyperParams(epochs=1))

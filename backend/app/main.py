@@ -11,7 +11,6 @@ from backend.app.api.routes.datasets import router as datasets_router
 from backend.app.api.routes.health import router as health_router
 from backend.app.api.routes.model_eval import router as model_eval_router
 from backend.app.api.routes.reviews import router as reviews_router
-from backend.app.api.routes.trace import router as trace_router
 from backend.app.api.routes.trainer import router as trainer_router
 from backend.app.api.routes.training_agent import router as training_agent_router
 from backend.app.api.routes.uploads import router as uploads_router
@@ -68,7 +67,6 @@ def create_app() -> FastAPI:
     app.include_router(trainer_router, prefix="/api")
     app.include_router(training_agent_router, prefix="/api")
     app.include_router(agent_harness_router, prefix="/api")
-    app.include_router(trace_router, prefix="/api")
     app.include_router(reviews_router, prefix="/api")
     app.include_router(uploads_router, prefix="/api")
     app.add_api_route("/metrics", metrics_response, methods=["GET"], include_in_schema=False)

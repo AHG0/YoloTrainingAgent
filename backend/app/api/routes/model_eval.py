@@ -13,6 +13,7 @@ from backend.app.models.model_eval import (
 from backend.app.services.agents import run_model_eval_agent
 from backend.app.services.model_eval.eval_service import run_model_evaluation
 from backend.app.stores import (
+    dataset_version_store,
     error_case_store,
     eval_metric_store,
     model_eval_report_store,
@@ -170,6 +171,20 @@ def apply_allowed_report(report_id: str) -> ModelVersion:
         raise HTTPException(
             status_code=400,
             detail=f"release gate did not allow this candidate: {report.deployment_decision or 'unknown'}",
+        )
+    if report.audit.get("release_applied_at"):
+        raise HTTPException(status_code=400, detail="this report has already been applied")
+    holdout = dataset_version_store.get(report.holdout_dataset_id) if report.holdout_dataset_id else None
+    if (
+        holdout is None
+        or holdout.evaluation_role != "release"
+        or not holdout.blind
+        or not holdout.is_holdout_locked
+        or report.audit.get("holdout_blind") is not True
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="production promotion requires an allowed report evaluated on a blind release holdout",
         )
     candidate = model_version_store.get(report.candidate_version_id)
     if candidate is None:

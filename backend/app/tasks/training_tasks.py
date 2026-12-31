@@ -148,6 +148,64 @@ def run_training_agent_task(
         return execute_training_agent_task(run_id, payload)
 
 
+def execute_resume_training_agent_task(run_id: str) -> dict[str, Any]:
+    """Execute phase for a human-approved frozen plan in the control worker."""
+    from backend.app.core.time import now_iso
+    from backend.app.services.agents.event_stream import AgentEventBroker
+    from backend.app.services.agents.training_agent import resume_training_agent_execution
+    from backend.app.stores import training_agent_run_store
+
+    broker = AgentEventBroker()
+
+    def publish(event: str, data: dict[str, Any]) -> None:
+        try:
+            broker.publish(run_id, event, data)
+        except Exception:
+            return
+
+    try:
+        run = resume_training_agent_execution(
+            run_id,
+            on_event=publish,
+            submitter=lambda submit_request: trainer_service.submit_job(
+                submit_request,
+                queue_prevalidated=True,
+            ),
+        )
+        publish("result", run.model_dump(mode="json"))
+        return run.model_dump(mode="json")
+    except Exception as exc:
+        message = f"{exc.__class__.__name__}: {exc}"
+        run = training_agent_run_store.get(run_id)
+        if run is not None and run.status == "executing":
+            run.status = "failed"
+            run.error = message
+            run.updated_at = now_iso()
+            training_agent_run_store.upsert(run)
+        publish("error", {"detail": message})
+        raise
+    finally:
+        publish("end", {"run_id": run_id})
+
+
+@celery_app.task(
+    bind=True,
+    name="gdsagent.resume_training_agent_task",
+    queue=settings.agent_control_task_queue,
+)
+def resume_training_agent_task(
+    self,
+    run_id: str,
+    execution_claim_id: str | None = None,
+    execution_owner_id: str | None = None,
+    execution_fencing_token: int | None = None,
+) -> dict[str, Any]:
+    from backend.app.services.distributed import fenced_execution
+
+    with fenced_execution(execution_claim_id, execution_owner_id, execution_fencing_token):
+        return execute_resume_training_agent_task(run_id)
+
+
 # 【中文】单个训练任务的执行体（worker 进程内）。
 # 刻意写成不依赖 Redis 的普通函数，便于直接单测。
 # 四道防线，全部针对"任务被重复投递"这一现实：
@@ -256,6 +314,56 @@ def execute_train_yolo_task(job_id: str, celery_task_id: str | None = None) -> d
     }
 
 
+def _job_belongs_to_training_agent(job_id: str) -> bool:
+    job = trainer_service.training_job_store.get(job_id)
+    return bool(job is not None and "training_agent_run=" in (job.notes or ""))
+
+
+def _enqueue_campaign_advance(job_id: str) -> None:
+    """Ask the agent control plane to converge the campaign after a training job.
+
+    Only jobs submitted by an agent run carry ``training_agent_run=<run_id>``
+    in their notes. Manual trainer jobs have no TrainingAgentRun, so enqueueing
+    an advance for them only produces pointless retries and a failed Celery task.
+    """
+    if not _job_belongs_to_training_agent(job_id):
+        return
+    from backend.app.services.distributed import (
+        distributed_execution_enabled,
+        enqueue_distributed_task,
+    )
+
+    try:
+        if distributed_execution_enabled():
+            enqueue_distributed_task(
+                aggregate_type="training_job",
+                aggregate_id=job_id,
+                operation="advance_campaign",
+                task_name="gdsagent.advance_training_campaign_task",
+                queue=settings.agent_control_task_queue,
+                args=[job_id],
+            )
+        else:
+            advance_training_campaign_task.delay(job_id)
+    except Exception as exc:
+        job = trainer_service.training_job_store.get(job_id)
+        if job is not None:
+            job.notes = (
+                f"{job.notes}\ncampaign_advance_enqueue_failed={exc.__class__.__name__}: {exc}"
+            ).strip()
+            trainer_service.training_job_store.upsert(job)
+
+
+def _run_train_yolo_task(job_id: str, celery_task_id: str | None) -> dict[str, Any]:
+    try:
+        return execute_train_yolo_task(job_id, celery_task_id=celery_task_id)
+    finally:
+        # Failed and cancelled jobs are terminal too: advancing persists the
+        # run/experiment failure immediately instead of waiting for an API poll,
+        # and is a no-op while the job is still non-terminal.
+        _enqueue_campaign_advance(job_id)
+
+
 @celery_app.task(bind=True, name="gdsagent.train_yolo_task", queue=settings.trainer_task_queue)
 def train_yolo_task(
     self,
@@ -264,34 +372,10 @@ def train_yolo_task(
     execution_owner_id: str | None = None,
     execution_fencing_token: int | None = None,
 ) -> dict[str, Any]:
-    from backend.app.services.distributed import (
-        distributed_execution_enabled,
-        enqueue_distributed_task,
-        fenced_execution,
-    )
+    from backend.app.services.distributed import fenced_execution
 
     with fenced_execution(execution_claim_id, execution_owner_id, execution_fencing_token):
-        result = execute_train_yolo_task(job_id, celery_task_id=self.request.id)
-        try:
-            if distributed_execution_enabled():
-                enqueue_distributed_task(
-                    aggregate_type="training_job",
-                    aggregate_id=job_id,
-                    operation="advance_campaign",
-                    task_name="gdsagent.advance_training_campaign_task",
-                    queue=settings.agent_control_task_queue,
-                    args=[job_id],
-                )
-            else:
-                advance_training_campaign_task.delay(job_id)
-        except Exception as exc:
-            job = trainer_service.training_job_store.get(job_id)
-            if job is not None:
-                job.notes = (
-                    f"{job.notes}\ncampaign_advance_enqueue_failed={exc.__class__.__name__}: {exc}"
-                ).strip()
-                trainer_service.training_job_store.upsert(job)
-        return result
+        return _run_train_yolo_task(job_id, self.request.id)
 
 
 # 【中文】Campaign 推进任务。注释里那句英文值得单独讲清楚，是个真实踩坑：
@@ -304,6 +388,50 @@ def train_yolo_task(
 # 真正的可用性判断交给下面的 Redis 派发——派发成功才是硬证据。
 # 另外 run 尚未可见时用 self.retry(countdown=2, max_retries=5) 重试：
 # 训练刚提交、Run 记录还没落库是常见的时序竞态，重试比直接失败合理。
+def _mark_campaign_advance_failed(run_id: str, exc: Exception) -> None:
+    """Persist a deterministic campaign-advance failure on run and experiment.
+
+    Policy/dataset/artifact ValueErrors are raised before holdout evaluation
+    starts. Without recording them, the run stays ``submitted`` with a queued
+    evaluation flag; refresh never re-enqueues because the task id is already
+    recorded, so the run would be stuck forever instead of exposing a retryable
+    failure.
+    """
+    from backend.app.core.time import now_iso
+    from backend.app.models.training_agent import ToolCallRecord
+    from backend.app.services.agents import conversation_memory
+    from backend.app.stores import experiment_store, training_agent_run_store
+
+    message = f"campaign advance failed: {exc.__class__.__name__}: {exc}"
+    run = training_agent_run_store.get(run_id)
+    if run is None or run.status in {"completed", "failed", "rejected"}:
+        return
+    experiment = experiment_store.get(run.experiment_id) if run.experiment_id else None
+    if experiment is not None and experiment.evidence.get("holdout_evaluation_status") == "succeeded":
+        return
+    if experiment is not None:
+        experiment.status = "failed"
+        experiment.decision = "stop"
+        experiment.stop_reason = message
+        experiment.evidence = {
+            **experiment.evidence,
+            "holdout_evaluation_status": "failed",
+            "holdout_evaluation_error": message,
+        }
+        experiment.updated_at = now_iso()
+        experiment_store.upsert(experiment)
+    run.status = "failed"
+    run.error = message
+    run.updated_at = now_iso()
+    run.tool_calls.append(ToolCallRecord(
+        tool="evaluate_locked_holdout",
+        outcome="failed",
+        summary=message,
+    ))
+    training_agent_run_store.upsert(run)
+    conversation_memory.record_run_memory(run)
+
+
 def _execute_advance_training_campaign_task(self, job_id: str) -> dict[str, Any]:
     from backend.app.services.agents.training_agent import (
         advance_training_campaign,
@@ -316,6 +444,15 @@ def _execute_advance_training_campaign_task(self, job_id: str) -> dict[str, Any]
         None,
     )
     if run is None:
+        job = trainer_service.training_job_store.get(job_id)
+        if job is not None and "training_agent_run=" not in (job.notes or ""):
+            return {
+                "run_id": None,
+                "status": job.status,
+                "experiment_id": None,
+                "error": None,
+                "skipped": "training job is not owned by a training agent run",
+            }
         raise self.retry(exc=RuntimeError(f"training agent run not yet visible for job {job_id}"), countdown=2, max_retries=5)
     # The current task proves that a worker consuming the trainer queue is
     # alive. A solo worker cannot answer Celery inspect while it is planning
@@ -330,7 +467,11 @@ def _execute_advance_training_campaign_task(self, job_id: str) -> dict[str, Any]
             ),
         )
 
-    advanced = advance_training_campaign(run.run_id, launcher=launch_from_worker)
+    try:
+        advanced = advance_training_campaign(run.run_id, launcher=launch_from_worker)
+    except ValueError as exc:
+        _mark_campaign_advance_failed(run.run_id, exc)
+        raise
     if advanced.request.benchmark_id:
         from backend.app.services.benchmarks import advance_benchmark_for_run
 

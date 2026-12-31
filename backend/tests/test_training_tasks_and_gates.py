@@ -303,7 +303,7 @@ def test_gate_checks_critical_class_recall() -> None:
 def test_gate_skips_missing_critical_class_metrics() -> None:
     result = decide_deployment(
         base=_eval(0.50, {"water_leak": {"recall": 0.90}}),
-        candidate=_eval(0.50, {}),  # 候选缺失指标 → 跳过而不是误拒
+        candidate=_eval(0.55, {}),  # 候选缺失类别指标 → 跳过而不是误拒
         base_false_negative_count=10,
         candidate_false_negative_count=10,
         critical_classes=["water_leak"],
@@ -320,6 +320,42 @@ def test_gate_handles_missing_map_scores() -> None:
         critical_classes=[],
     )
     assert result.decision == "allow"
+
+
+def test_gate_rejects_near_zero_metrics() -> None:
+    result = decide_deployment(
+        base=_eval(0.0),
+        candidate=_eval(0.000335),
+        base_false_negative_count=120,
+        candidate_false_negative_count=120,
+        critical_classes=["water_leak"],
+    )
+    assert result.decision == "reject"
+    assert any("minimum release threshold" in reason for reason in result.reasons)
+
+
+def test_gate_requires_positive_improvement() -> None:
+    result = decide_deployment(
+        base=_eval(0.50),
+        candidate=_eval(0.50),
+        base_false_negative_count=10,
+        candidate_false_negative_count=10,
+        critical_classes=[],
+    )
+    assert result.decision == "needs_review"
+    assert any("did not improve" in reason for reason in result.reasons)
+
+
+def test_gate_rejects_large_relative_drop_below_absolute_threshold() -> None:
+    result = decide_deployment(
+        base=_eval(0.0002828),
+        candidate=_eval(0.0000262),
+        base_false_negative_count=103,
+        candidate_false_negative_count=103,
+        critical_classes=["water_leak"],
+    )
+    assert result.decision == "reject"
+    assert any("relative" in reason for reason in result.reasons)
 
 
 # ---------------------------------------------------------------------------
@@ -436,3 +472,114 @@ def test_advance_campaign_runs_next_round_and_reports(monkeypatch) -> None:
         "error": None,
     }
     assert len(launchers) == 1 and callable(launchers[0])
+
+
+def test_failed_training_still_enqueues_campaign_advance(monkeypatch, fake_store) -> None:
+    fake_store(_job(job_id="job_agent", notes="training_agent_run=run_001; objective=x"))
+    queued: list[str] = []
+    monkeypatch.setattr(
+        training_tasks,
+        "execute_train_yolo_task",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("training exploded")),
+    )
+    monkeypatch.setattr(
+        training_tasks.advance_training_campaign_task,
+        "delay",
+        lambda job_id: queued.append(job_id),
+    )
+
+    with pytest.raises(RuntimeError, match="training exploded"):
+        training_tasks._run_train_yolo_task("job_agent", "task_1")
+
+    assert queued == ["job_agent"]
+
+
+def test_manual_training_job_does_not_enqueue_campaign_advance(monkeypatch, fake_store) -> None:
+    fake_store(_job(job_id="job_manual", notes="manual training"))
+    queued: list[str] = []
+    monkeypatch.setattr(
+        training_tasks,
+        "execute_train_yolo_task",
+        lambda *args, **kwargs: {"job_id": "job_manual", "status": "succeeded"},
+    )
+    monkeypatch.setattr(
+        training_tasks.advance_training_campaign_task,
+        "delay",
+        lambda job_id: queued.append(job_id),
+    )
+
+    result = training_tasks._run_train_yolo_task("job_manual", "task_2")
+
+    assert result["status"] == "succeeded"
+    assert queued == []
+
+
+def test_advance_campaign_skips_manual_job_without_run(monkeypatch, fake_store) -> None:
+    fake_store(_job(job_id="job_manual", notes="manual training"))
+    monkeypatch.setattr(stores_pkg, "training_agent_run_store", _RunStore([]))
+
+    result = _execute_advance_training_campaign_task(_FakeCelerySelf(), "job_manual")
+
+    assert result["run_id"] is None
+    assert result["status"] == "pending"
+    assert "not owned" in result["skipped"]
+
+
+class _ExperimentStore:
+    def __init__(self, experiment: Any) -> None:
+        self.experiment = experiment
+        self.upserted: list[Any] = []
+
+    def get(self, experiment_id: str) -> Any:
+        return self.experiment if self.experiment.experiment_id == experiment_id else None
+
+    def upsert(self, item: Any) -> Any:
+        self.experiment = item
+        self.upserted.append(item)
+        return item
+
+
+def test_advance_campaign_records_deterministic_failure_on_run(monkeypatch) -> None:
+    from backend.app.services.agents import conversation_memory
+
+    run = SimpleNamespace(
+        run_id="run_001",
+        job_id="job_001",
+        experiment_id="exp_001",
+        status="submitted",
+        error=None,
+        updated_at=None,
+        tool_calls=[],
+    )
+    experiment = SimpleNamespace(
+        experiment_id="exp_001",
+        status="evaluating",
+        decision="pending",
+        stop_reason=None,
+        evidence={"holdout_evaluation_status": "queued"},
+        updated_at=None,
+    )
+    experiment_store = _ExperimentStore(experiment)
+    monkeypatch.setattr(stores_pkg, "training_agent_run_store", _RunStore([run]))
+    monkeypatch.setattr(stores_pkg, "experiment_store", experiment_store)
+    monkeypatch.setattr(conversation_memory, "record_run_memory", lambda _run: None)
+    monkeypatch.setattr(
+        training_agent_mod,
+        "advance_training_campaign",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            ValueError("development evaluation dataset is unavailable: holdout")
+        ),
+    )
+
+    with pytest.raises(ValueError, match="dataset is unavailable"):
+        _execute_advance_training_campaign_task(_FakeCelerySelf(), "job_001")
+
+    assert run.status == "failed"
+    assert "campaign advance failed: ValueError" in run.error
+    assert experiment.status == "failed" and experiment.decision == "stop"
+    assert experiment.evidence["holdout_evaluation_status"] == "failed"
+    assert experiment.evidence["holdout_evaluation_error"] == run.error
+    assert any(
+        call.tool == "evaluate_locked_holdout" and call.outcome == "failed"
+        for call in run.tool_calls
+    )

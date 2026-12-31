@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
   FlaskConical,
+  MessagesSquare,
   History,
   LayoutDashboard,
   PlaySquare,
@@ -30,6 +31,7 @@ type Props = {
 
 const NAVIGATION_ICONS: Record<PageKey, NavItem["icon"]> = {
   dashboard: LayoutDashboard,
+  chat: MessagesSquare,
   "agent-run": WandSparkles,
   experiments: History,
   benchmarks: FlaskConical,

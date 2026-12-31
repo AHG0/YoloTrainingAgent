@@ -6,6 +6,9 @@ import { PageErrorBoundary } from "./components/PageErrorBoundary";
 import { LoadingState } from "./components/LoadingState";
 import { PAGE_PATHS, PAGE_TITLES, type PageKey } from "./navigation";
 
+const ChatPage = lazy(() =>
+  import("./pages/ChatPage").then((module) => ({ default: module.ChatPage })),
+);
 const DashboardPage = lazy(() =>
   import("./pages/DashboardPage").then((module) => ({ default: module.DashboardPage })),
 );
@@ -44,10 +47,20 @@ export default function App() {
   const routerNavigate = useNavigate();
   const current = PATH_TO_PAGE.get(location.pathname) ?? "dashboard";
 
-  const navigate = useCallback((page: PageKey) => {
+  const navigate = useCallback((page: PageKey, options?: { runId?: string }) => {
     rememberPage(page);
-    routerNavigate(PAGE_PATHS[page]);
-  }, [routerNavigate]);
+    if (page === current && !options?.runId) {
+      // Re-selecting the active navigation entry (for example the sidebar
+      // "Agent 对话" button while a thread is open) must keep the current
+      // query state such as ?thread= or ?run= instead of resetting the view.
+      routerNavigate(`${PAGE_PATHS[page]}${location.search}`, { replace: true });
+      return;
+    }
+    const path = options?.runId
+      ? `${PAGE_PATHS[page]}?run=${encodeURIComponent(options.runId)}`
+      : PAGE_PATHS[page];
+    routerNavigate(path);
+  }, [current, location.search, routerNavigate]);
 
   useEffect(() => {
     if (!PATH_TO_PAGE.has(location.pathname)) return;
@@ -62,6 +75,7 @@ export default function App() {
           <Routes>
             <Route path="/" element={<Navigate to={storedPath()} replace />} />
             <Route path="/dashboard" element={<DashboardPage onNavigate={navigate} />} />
+            <Route path="/chat" element={<ChatPage onNavigate={navigate} />} />
             <Route path="/agent-run" element={<TrainingAgentPage workspace="run" onNavigate={navigate} />} />
             <Route path="/experiments" element={<TrainingAgentPage workspace="results" onNavigate={navigate} />} />
             <Route path="/benchmarks" element={<TrainingAgentPage workspace="benchmark" onNavigate={navigate} />} />

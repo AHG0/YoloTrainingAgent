@@ -152,7 +152,7 @@ def test_separated_protocol_uses_development_and_keeps_release_blind(
     assert record.development_dataset_id == development.dataset_id
     assert record.release_holdout_dataset_id == release.dataset_id
     assert record.evidence["release_holdout_blind"] is True
-    assert record.evidence["leakage_report"]["status"] == "passed"
+    assert [item["status"] for item in record.evidence["leakage_reports"]] == ["passed"] * 3
 
 
 def test_optuna_arm_stays_inside_registered_bounds() -> None:

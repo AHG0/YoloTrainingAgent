@@ -44,6 +44,8 @@ def _dataset(dataset_id: str = "ds_holdout") -> DatasetVersion:
         task="water_leak",
         source_type="external_yolo",
         purpose="holdout",
+        evaluation_role="release",
+        blind=True,
         data_yaml_path="data/agent_shared/dataset_exports/ds_holdout/data.yaml",
         sample_count=3,
         classes=["leak", "person"],
@@ -159,6 +161,7 @@ def _wire_stores(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(route_module, "model_eval_report_store", reports)
     monkeypatch.setattr(route_module, "error_case_store", errors)
     monkeypatch.setattr(route_module, "model_version_store", versions)
+    monkeypatch.setattr(route_module, "dataset_version_store", datasets)
     return versions, datasets, metrics, errors, reports
 
 
@@ -343,9 +346,10 @@ def test_model_eval_run_api_and_report_error_queries(tmp_path: Path, monkeypatch
 
 
 def test_release_report_is_the_only_production_transition(tmp_path: Path, monkeypatch) -> None:
-    versions, _, _, _, reports = _wire_stores(tmp_path, monkeypatch)
+    versions, datasets, _, _, reports = _wire_stores(tmp_path, monkeypatch)
     from backend.app.models.model_eval import DeploymentSuggestion, ModelEvalReport, VersionComparison
 
+    datasets.upsert(_dataset())
     base = _version("base")
     base.stage = "production"
     candidate = _version("candidate")
@@ -355,6 +359,7 @@ def test_release_report_is_the_only_production_transition(tmp_path: Path, monkey
         report_id="allowed_report",
         base_version_id=base.version_id,
         candidate_version_id=candidate.version_id,
+        holdout_dataset_id="ds_holdout",
         summary="gate passed",
         version_comparison=VersionComparison(
             base_version_id=base.version_id,
@@ -367,24 +372,32 @@ def test_release_report_is_the_only_production_transition(tmp_path: Path, monkey
             rationale="all gates passed",
         ),
         deployment_decision="allow",
+        audit={"holdout_blind": True},
     )
     reports.upsert(report)
     client = TestClient(create_app())
 
     direct = candidate.model_copy(update={"stage": "production"})
     assert client.post("/api/model-eval/versions", json=direct.model_dump(mode="json")).status_code == 400
-    response = client.post("/api/model-eval/reports/allowed_report/apply")
-
-    assert response.status_code == 200
-    assert response.json()["stage"] == "production"
+    assert client.post("/api/model-eval/reports/allowed_report/apply").status_code == 200
+    assert versions.get("candidate").stage == "production"
     assert versions.get("base").stage == "archived"
     assert reports.get("allowed_report").audit["released_version_id"] == "candidate"
+    assert client.post("/api/model-eval/reports/allowed_report/apply").status_code == 400
 
     rejected = report.model_copy(deep=True)
     rejected.report_id = "rejected_report"
     rejected.deployment_decision = "reject"
     reports.upsert(rejected)
     assert client.post("/api/model-eval/reports/rejected_report/apply").status_code == 400
+
+    dev_only = report.model_copy(deep=True)
+    dev_only.report_id = "dev_report"
+    dev_only.audit = {}
+    reports.upsert(dev_only)
+    dev_response = client.post("/api/model-eval/reports/dev_report/apply")
+    assert dev_response.status_code == 400
+    assert "blind release holdout" in dev_response.json()["detail"]
 
 
 def test_prediction_batch_preserves_original_sample_ids(tmp_path: Path) -> None:
@@ -414,3 +427,112 @@ def test_prediction_batch_preserves_original_sample_ids(tmp_path: Path) -> None:
     # batching here previously caused intermittent CUDA OOM on an 8 GiB GPU.
     assert [len(call["source"]) for call in predict_calls] == [1, 1, 1, 1, 1, 1]
     assert all(call["stream"] is True for call in predict_calls)
+
+
+def _scored_result(map50_95: float) -> YoloEvalResult:
+    return YoloEvalResult(
+        map50=map50_95,
+        map50_95=map50_95,
+        precision=0.5,
+        recall=0.5,
+        per_class={},
+        predictions=[],
+        ground_truths=[],
+    )
+
+
+def test_model_eval_requires_blind_release_holdout(tmp_path: Path, monkeypatch) -> None:
+    versions, datasets, *_ = _wire_stores(tmp_path, monkeypatch)
+    versions.upsert(_version("base"))
+    versions.upsert(_version("candidate"))
+    dev = _dataset("ds_dev").model_copy(update={"evaluation_role": "development", "blind": False})
+    datasets.upsert(dev)
+    runner = FakeRunner({"base": _scored_result(0.55), "candidate": _scored_result(0.60)})
+
+    with pytest.raises(ValueError, match="blind release holdout"):
+        run_model_evaluation(
+            candidate_model_id="candidate",
+            base_model_id="base",
+            holdout_dataset_id="ds_dev",
+            runner=runner,
+        )
+    assert runner.calls == []
+
+
+def test_model_eval_release_holdout_is_single_use(tmp_path: Path, monkeypatch) -> None:
+    versions, datasets, *_ = _wire_stores(tmp_path, monkeypatch)
+    versions.upsert(_version("base"))
+    versions.upsert(_version("candidate"))
+    versions.upsert(_version("candidate2"))
+    datasets.upsert(_dataset())
+    runner = FakeRunner({
+        "base": _scored_result(0.55),
+        "candidate": _scored_result(0.60),
+        "candidate2": _scored_result(0.62),
+    })
+
+    first = run_model_evaluation(
+        candidate_model_id="candidate",
+        base_model_id="base",
+        holdout_dataset_id="ds_holdout",
+        runner=runner,
+    )
+    assert first.deployment_decision == "allow"
+    assert runner.calls == ["base", "candidate"]
+
+    with pytest.raises(ValueError, match="already evaluated"):
+        run_model_evaluation(
+            candidate_model_id="candidate",
+            base_model_id="base",
+            holdout_dataset_id="ds_holdout",
+            runner=runner,
+        )
+    with pytest.raises(ValueError, match="sealed"):
+        run_model_evaluation(
+            candidate_model_id="candidate2",
+            base_model_id="base",
+            holdout_dataset_id="ds_holdout",
+            runner=runner,
+        )
+    assert runner.calls == ["base", "candidate"]
+
+
+def test_model_eval_candidate_wins_follows_primary_metric(tmp_path: Path, monkeypatch) -> None:
+    versions, datasets, *_ = _wire_stores(tmp_path, monkeypatch)
+    versions.upsert(_version("base"))
+    versions.upsert(_version("candidate"))
+    datasets.upsert(_dataset())
+    runner = FakeRunner({
+        "base": _scored_result(0.0002828),
+        "candidate": _scored_result(0.0000262),
+    })
+
+    report = run_model_evaluation(
+        candidate_model_id="candidate",
+        base_model_id="base",
+        holdout_dataset_id="ds_holdout",
+        runner=runner,
+    )
+
+    assert report.deployment_decision == "reject"
+    assert report.version_comparison.candidate_wins is False
+
+
+def test_model_eval_run_api_rejects_development_holdout(tmp_path: Path, monkeypatch) -> None:
+    versions, datasets, *_ = _wire_stores(tmp_path, monkeypatch)
+    versions.upsert(_version("base"))
+    versions.upsert(_version("candidate"))
+    dev = _dataset("ds_dev").model_copy(update={"evaluation_role": "development", "blind": False})
+    datasets.upsert(dev)
+
+    response = TestClient(create_app()).post(
+        "/api/model-eval/runs",
+        json={
+            "candidate_model_id": "candidate",
+            "base_model_id": "base",
+            "holdout_dataset_id": "ds_dev",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "blind release holdout" in response.json()["detail"]

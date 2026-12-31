@@ -10,7 +10,12 @@ import { normalizeTrainingLogs } from "../lib/formatters";
 export type TrainingAgentWorkspace = "run" | "results" | "benchmark";
 
 function runIsActive(run: TrainingAgentRun | null | undefined): boolean {
-  return run?.status === "planning" || run?.status === "submitted";
+  // ``executing`` is persisted between approval and job submission while the
+  // control worker runs the execute phase; without polling here the run page
+  // would stay frozen on "执行中" until a manual refresh.
+  return run?.status === "planning"
+    || run?.status === "executing"
+    || run?.status === "submitted";
 }
 
 function jobIsActive(job: TrainingJob | null | undefined): boolean {

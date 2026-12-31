@@ -1,9 +1,8 @@
-"""补充测试：Agent 服务与审计链路、Agent/Trace/Alarms 路由。
+"""补充测试：Agent 服务与审计链路、Agent/Alarms 路由。
 
 覆盖基线中覆盖率最低的模块：
 - backend/app/services/agent_service.py (29%)
 - backend/app/api/routes/agent.py (43%)
-- backend/app/api/routes/trace.py (43%)
 - backend/app/services/audit_store.py (46%)
 - backend/app/api/routes/alarms.py (63%)
 """
@@ -16,11 +15,9 @@ from fastapi.testclient import TestClient
 
 import backend.app.api.routes.agent as agent_routes
 import backend.app.api.routes.alarms as alarms_routes
-import backend.app.api.routes.trace as trace_routes
 import backend.app.services.agent_service as agent_service_module
 from backend.app.main import app
 from backend.app.models.alarm import Alarm, Detection, NodeAudit
-from backend.app.models.trace import AgentRun, Artifact, ToolInvocation
 from backend.app.services.audit_store import AuditStore
 
 client = TestClient(app)
@@ -422,108 +419,6 @@ def test_agent_batch_success(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert [r["alarm_id"] for r in response.json()["results"]] == ["alarm_a", "alarm_b"]
-
-
-# ---------------------------------------------------------------------------
-# /api/trace 路由
-# ---------------------------------------------------------------------------
-
-def _run(run_id: str = "run_1") -> AgentRun:
-    return AgentRun(run_id=run_id, agent_name="alarm_agent", trace_id=f"trace_{run_id}")
-
-
-class _FakeRunStore:
-    def __init__(self, runs: dict[str, AgentRun]) -> None:
-        self._runs = runs
-
-    def get(self, run_id: str):
-        return self._runs.get(run_id)
-
-    def latest(self, limit: int = 20):
-        return list(self._runs.values())[:limit]
-
-
-class _FakeInvocationStore:
-    def __init__(self, items: dict[str, list[ToolInvocation]]) -> None:
-        self._items = items
-
-    def by_run(self, run_id: str):
-        return self._items.get(run_id, [])
-
-
-class _FakeArtifactStore:
-    def __init__(self, items: dict[str, list[Artifact]]) -> None:
-        self._items = items
-
-    def by_run(self, run_id: str):
-        return self._items.get(run_id, [])
-
-
-def _patch_trace_stores(monkeypatch, runs: dict[str, AgentRun]) -> None:
-    monkeypatch.setattr(trace_routes, "agent_run_store", _FakeRunStore(runs))
-    monkeypatch.setattr(trace_routes, "tool_invocation_store", _FakeInvocationStore({}))
-    monkeypatch.setattr(trace_routes, "artifact_store", _FakeArtifactStore({}))
-
-
-def test_trace_list_runs_respects_limit(monkeypatch) -> None:
-    runs = {f"run_{i}": _run(f"run_{i}") for i in range(5)}
-    _patch_trace_stores(monkeypatch, runs)
-
-    response = client.get("/api/trace/runs", params={"limit": 3})
-
-    assert response.status_code == 200
-    assert len(response.json()) == 3
-
-    invalid = client.get("/api/trace/runs", params={"limit": 0})
-    assert invalid.status_code == 422
-
-
-def test_trace_run_detail_404_and_success(monkeypatch) -> None:
-    _patch_trace_stores(monkeypatch, {"run_1": _run("run_1")})
-
-    missing = client.get("/api/trace/runs/run_missing")
-    assert missing.status_code == 404
-    assert "run_missing" in missing.json()["detail"]
-
-    found = client.get("/api/trace/runs/run_1")
-    assert found.status_code == 200
-    payload = found.json()
-    assert payload["agent_run"]["run_id"] == "run_1"
-    assert payload["tool_invocations"] == []
-    assert payload["artifacts"] == []
-
-
-def test_trace_tools_and_artifacts_404_for_unknown_run(monkeypatch) -> None:
-    _patch_trace_stores(monkeypatch, {})
-
-    assert client.get("/api/trace/runs/none/tools").status_code == 404
-    assert client.get("/api/trace/runs/none/artifacts").status_code == 404
-
-
-def test_trace_tools_and_artifacts_return_records(monkeypatch) -> None:
-    invocation = ToolInvocation(
-        invocation_id="inv_1", run_id="run_1", tool_name="fetch_context",
-        status="succeeded", latency_ms=12,
-    )
-    artifact = Artifact(
-        artifact_id="art_1", artifact_type="eval_report", uri="/data/report.json",
-        producer_run_id="run_1",
-    )
-    monkeypatch.setattr(trace_routes, "agent_run_store", _FakeRunStore({"run_1": _run()}))
-    monkeypatch.setattr(
-        trace_routes, "tool_invocation_store", _FakeInvocationStore({"run_1": [invocation]})
-    )
-    monkeypatch.setattr(
-        trace_routes, "artifact_store", _FakeArtifactStore({"run_1": [artifact]})
-    )
-
-    tools = client.get("/api/trace/runs/run_1/tools")
-    assert tools.status_code == 200
-    assert tools.json()[0]["tool_name"] == "fetch_context"
-
-    arts = client.get("/api/trace/runs/run_1/artifacts")
-    assert arts.status_code == 200
-    assert arts.json()[0]["artifact_type"] == "eval_report"
 
 
 # ---------------------------------------------------------------------------

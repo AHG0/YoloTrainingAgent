@@ -22,11 +22,13 @@ export function isFailureOutcome(value: string | null | undefined): boolean {
 export function StatusTag({ status }: { status: string }) {
   const color = isSuccessOutcome(status) || status === "completed" ? "green"
     : isFailureOutcome(status) || status === "budget_exhausted" ? "red"
-      : ["planned", "pruned", "pending", "not_started"].includes(status) ? "blue"
-        : "processing";
+      : status === "awaiting_approval" ? "gold"
+        : ["planned", "pruned", "pending", "not_started"].includes(status) ? "blue"
+          : "processing";
   const labels: Record<string, string> = {
     completed: "已完成", succeeded: "成功", success: "成功", failed: "失败", cancelled: "已取消",
     submitted: "训练中", running: "运行中", pending: "等待中", planned: "已规划", planning: "决策中",
+    awaiting_approval: "等待审批", executing: "执行中",
     pruned: "已提前停止", budget_exhausted: "预算已用完", idle: "空闲", not_started: "未开始",
     queued: "排队中", rejected: "未通过", approved: "通过", allow: "通过", reject: "未通过",
   };

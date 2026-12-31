@@ -12,7 +12,12 @@ from backend.app.main import app
 from backend.app.models.dataset import DatasetSplit, DatasetVersion
 from backend.app.models.experiment import ExperimentBudget, ExperimentRecord
 from backend.app.models.training import TrainingHyperParams, TrainingJob
-from backend.app.models.training_agent import TrainingAgentConstraints, TrainingAgentRequest, TrainingAgentRun
+from backend.app.models.training_agent import (
+    TrainingAgentApproval,
+    TrainingAgentConstraints,
+    TrainingAgentRequest,
+    TrainingAgentRun,
+)
 from backend.app.services.agents import event_stream, training_agent
 from backend.app.services.agents.training_agent import (
     analyze_training_job,
@@ -39,6 +44,64 @@ def _dataset(dataset_id: str, *, task: str = "water_leak", count: int = 1200) ->
         ),
         is_holdout_locked=False,
     )
+
+
+def _approval_memory_store(monkeypatch) -> dict[str, TrainingAgentRun]:
+    """Persist runs in memory so approval/gate transitions can be re-read."""
+    runs: dict[str, TrainingAgentRun] = {}
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda run_id: runs.get(run_id))
+    monkeypatch.setattr(
+        training_agent.training_agent_run_store,
+        "upsert",
+        lambda run: runs.__setitem__(run.run_id, run) or run,
+    )
+    monkeypatch.setattr(training_agent, "_publish_run_event", lambda *_args, **_kwargs: None)
+    return runs
+
+
+def _capture_execute_enqueue(monkeypatch) -> list[tuple[list[str], str]]:
+    from backend.app.tasks import training_tasks
+
+    queued: list[tuple[list[str], str]] = []
+
+    class Task:
+        id = "execute-task"
+
+    monkeypatch.setattr(
+        training_tasks.resume_training_agent_task,
+        "apply_async",
+        lambda *, args, task_id: queued.append((args, task_id)) or Task(),
+    )
+    return queued
+
+
+def _stub_execute_environment(monkeypatch, dataset_id: str = "approval_ds"):
+    dataset = _dataset(dataset_id)
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True})
+    experiment = type("Experiment", (), {
+        "experiment_id": f"exp_{dataset_id}",
+        "job_id": None,
+        "status": "planned",
+        "evidence": {},
+        "updated_at": "",
+        "decision": "pending",
+        "stop_reason": None,
+    })()
+    created: list[object] = []
+    monkeypatch.setattr(
+        training_agent,
+        "create_experiment",
+        lambda *_args, **_kwargs: created.append(experiment) or experiment,
+    )
+    monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
+    monkeypatch.setattr(
+        training_agent,
+        "export_dataset",
+        lambda _: type("Export", (), {"train_count": 1180, "val_count": 20})(),
+    )
+    return dataset, experiment, created
 
 
 def test_agent_selects_best_dataset_and_clamps_parameters(monkeypatch):
@@ -257,6 +320,25 @@ def test_history_reranker_guards_cold_start_learning_rate_boundary():
     assert selected["warmup_epochs"] == pytest.approx(3.0)
 
 
+def test_history_reranker_enforces_batch_floor_on_cold_start():
+    request = TrainingAgentRequest(
+        task="water_leak",
+        planner_strategy="agent",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=8),
+    )
+    proposal = {
+        "dataset_id": "dataset", "base_weights": "yolo11n.pt", "epochs": 2,
+        "imgsz": 320, "batch": 1, "lr0": 0.01, "patience": 2,
+        "rationale": "显存保守",
+    }
+
+    selected, audit = training_agent._history_guided_candidate(request, proposal, {"top_configurations": []})
+
+    assert selected["batch"] == 8
+    assert audit["mode"] == "cold_start_hardware_guard"
+    assert audit["changed_fields"] == ["batch"]
+
+
 def test_history_reranker_uses_cost_efficiency_when_objective_requests_it():
     request = TrainingAgentRequest(
         task="water_leak",
@@ -300,6 +382,8 @@ def test_agent_rejects_task_mismatch(monkeypatch):
 
 
 def test_execute_exports_submits_and_analyzes(monkeypatch, tmp_path: Path):
+    _approval_memory_store(monkeypatch)
+    queued = _capture_execute_enqueue(monkeypatch)
     dataset = _dataset("selected")
     monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
     monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
@@ -308,7 +392,12 @@ def test_execute_exports_submits_and_analyzes(monkeypatch, tmp_path: Path):
         "experiment_id": "exp_test", "job_id": None, "status": "planned",
         "evidence": {}, "updated_at": None,
     })()
-    monkeypatch.setattr(training_agent, "create_experiment", lambda *_args, **_kwargs: experiment)
+    created: list[str] = []
+    monkeypatch.setattr(
+        training_agent,
+        "create_experiment",
+        lambda *_args, **_kwargs: created.append("created") or experiment,
+    )
     monkeypatch.setattr(training_agent.experiment_store, "upsert", lambda item: item)
     monkeypatch.setattr(training_agent, "complete_experiment", lambda item, job, metrics: item)
     monkeypatch.setattr(
@@ -317,7 +406,10 @@ def test_execute_exports_submits_and_analyzes(monkeypatch, tmp_path: Path):
         lambda _: type("Export", (), {"train_count": 1180, "val_count": 20})(),
     )
 
+    submitted = []
+
     def submit(req):
+        submitted.append(req)
         return TrainingJob(
             job_id="job_agent_test",
             dataset_id=req.dataset_id,
@@ -332,17 +424,41 @@ def test_execute_exports_submits_and_analyzes(monkeypatch, tmp_path: Path):
         submitter=submit,
     )
 
-    assert run.status == "submitted"
-    assert run.job_id == "job_agent_test"
-    assert run.analysis is not None
-    assert run.analysis.normalized_metrics["map50"] == 0.86
-    assert any("召回率明显低于精确率" in risk for risk in run.analysis.risks)
+    assert run.status == "awaiting_approval"
+    assert run.phase == "plan"
+    assert run.plan is not None
+    assert run.approval is not None and run.approval.status == "pending"
+    assert run.job_id is None and run.experiment_id is None
+    assert created == [] and submitted == [] and queued == []
+
+    approved = training_agent.decide_training_agent_approval(
+        run.run_id, decision="approve", decided_by="qa", note="方案确认",
+    )
+    assert approved.status == "executing"
+    assert approved.phase == "execute"
+    assert approved.approval.status == "approved"
+    assert approved.approval.decided_by == "qa"
+    assert len(queued) == 1 and queued[0][0] == [run.run_id]
+    assert queued[0][1].startswith("gds-execute-")
+
+    executed = training_agent.resume_training_agent_execution(run.run_id, submitter=submit)
+    assert executed.status == "submitted"
+    assert executed.job_id == "job_agent_test"
+    assert executed.analysis is not None
+    assert executed.analysis.normalized_metrics["map50"] == 0.86
+    assert any("召回率明显低于精确率" in risk for risk in executed.analysis.risks)
     assert experiment.status == "evaluating"
     assert experiment.evidence["holdout_evaluation_status"] == "pending"
-    assert [call.tool for call in run.tool_calls][-2:] == ["export_yolo_dataset", "submit_yolo_training"]
+    assert experiment.evidence["approval_id"] == approved.approval.approval_id
+    assert [call.tool for call in executed.tool_calls][-2:] == ["export_yolo_dataset", "submit_yolo_training"]
+    # Redelivery of the execute phase is idempotent and never submits twice.
+    assert training_agent.resume_training_agent_execution(run.run_id, submitter=submit).job_id == "job_agent_test"
+    assert len(submitted) == 1
 
 
 def test_submission_failure_rejects_planned_experiment(monkeypatch):
+    _approval_memory_store(monkeypatch)
+    _capture_execute_enqueue(monkeypatch)
     dataset = _dataset("selected")
     monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
     monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
@@ -364,12 +480,164 @@ def test_submission_failure_rejects_planned_experiment(monkeypatch):
         TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
         submitter=lambda _req: (_ for _ in ()).throw(RuntimeError("queue unavailable")),
     )
+    assert run.status == "awaiting_approval"
+    training_agent.decide_training_agent_approval(run.run_id, decision="approve", decided_by="qa")
+    failed = training_agent.resume_training_agent_execution(
+        run.run_id,
+        submitter=lambda _req: (_ for _ in ()).throw(RuntimeError("queue unavailable")),
+    )
 
-    assert run.status == "failed"
+    assert failed.status == "failed"
     assert experiment.status == "rejected"
     assert experiment.decision == "stop"
     assert "queue unavailable" in experiment.stop_reason
     assert persisted[-1] is experiment
+
+
+def test_execute_rejection_blocks_training_submission(monkeypatch):
+    runs = _approval_memory_store(monkeypatch)
+    queued = _capture_execute_enqueue(monkeypatch)
+    _dataset_obj, _experiment, created = _stub_execute_environment(monkeypatch, "reject_ds")
+    submitted = []
+    run = run_training_agent(
+        TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
+        submitter=lambda req: submitted.append(req),
+    )
+    assert run.status == "awaiting_approval"
+
+    rejected = training_agent.decide_training_agent_approval(
+        run.run_id, decision="reject", decided_by="reviewer", note="预算未批准",
+    )
+    assert rejected.status == "rejected"
+    assert rejected.phase == "plan"
+    assert rejected.approval is not None and rejected.approval.status == "rejected"
+    assert rejected.approval.decided_by == "reviewer"
+    assert rejected.approval.note == "预算未批准"
+    assert rejected.job_id is None and rejected.experiment_id is None
+    assert created == [] and submitted == [] and queued == []
+    assert runs[run.run_id].status == "rejected"
+    assert any(call.tool == "training_agent_approval" and call.outcome == "succeeded" for call in rejected.tool_calls)
+    # Rejecting again is idempotent; execution can never be approved afterwards.
+    assert training_agent.decide_training_agent_approval(run.run_id, decision="reject").status == "rejected"
+    with pytest.raises(ValueError, match="not awaiting approval"):
+        training_agent.decide_training_agent_approval(run.run_id, decision="approve")
+    assert created == [] and submitted == []
+
+
+def test_plan_stage_can_be_approved_into_execute_phase(monkeypatch):
+    _approval_memory_store(monkeypatch)
+    queued = _capture_execute_enqueue(monkeypatch)
+    _stub_execute_environment(monkeypatch, "staged_ds")
+    planned = run_training_agent(
+        TrainingAgentRequest(task="water_leak", mode="plan", use_llm_planner=False),
+        submitter=lambda _req: pytest.fail("plan mode must not submit training"),
+    )
+    assert planned.status == "planned"
+    assert planned.phase == "plan"
+    assert planned.approval is None and planned.plan is not None
+
+    approved = training_agent.decide_training_agent_approval(
+        planned.run_id, decision="approve", decided_by="operator",
+    )
+    assert approved.status == "executing"
+    assert approved.phase == "execute"
+    assert approved.approval is not None and approved.approval.status == "approved"
+    assert queued and queued[0][0] == [planned.run_id]
+
+    submitted = []
+    executed = training_agent.resume_training_agent_execution(
+        planned.run_id,
+        submitter=lambda req: submitted.append(req) or TrainingJob(
+            job_id="staged_job", dataset_id=req.dataset_id, status="pending",
+        ),
+    )
+    assert executed.status == "submitted"
+    assert executed.job_id == "staged_job"
+    assert executed.plan is not None and executed.plan.hyper_params == planned.plan.hyper_params
+    assert len(submitted) == 1
+
+
+def test_auto_approval_policy_executes_with_audited_policy_approval(monkeypatch):
+    _approval_memory_store(monkeypatch)
+    _capture_execute_enqueue(monkeypatch)
+    _stub_execute_environment(monkeypatch, "auto_ds")
+    submitted = []
+    run = run_training_agent(
+        TrainingAgentRequest(
+            task="water_leak", mode="execute", approval_policy="auto", use_llm_planner=False,
+        ),
+        submitter=lambda req: submitted.append(req) or TrainingJob(
+            job_id="auto_job", dataset_id=req.dataset_id, status="pending",
+        ),
+    )
+    assert run.status == "submitted"
+    assert run.phase == "execute"
+    assert run.job_id == "auto_job"
+    assert run.approval is not None
+    assert run.approval.status == "approved"
+    assert run.approval.decided_by == "policy:auto"
+    assert len(submitted) == 1
+
+
+def test_approval_enqueue_failure_keeps_gate_retryable(monkeypatch):
+    _approval_memory_store(monkeypatch)
+    _stub_execute_environment(monkeypatch, "enqueue_fail_ds")
+    from backend.app.tasks import training_tasks
+
+    def fail_enqueue(**_kwargs):
+        raise RuntimeError("broker offline")
+
+    monkeypatch.setattr(training_tasks.resume_training_agent_task, "apply_async", fail_enqueue)
+    run = run_training_agent(
+        TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
+        submitter=lambda _req: pytest.fail("training must not submit without an execution task"),
+    )
+    with pytest.raises(RuntimeError, match="broker offline"):
+        training_agent.decide_training_agent_approval(run.run_id, decision="approve", decided_by="qa")
+    stored = training_agent.training_agent_run_store.get(run.run_id)
+    assert stored.status == "awaiting_approval"
+    assert stored.phase == "plan"
+    assert stored.approval is not None and stored.approval.status == "pending"
+    assert stored.approval.decided_by is None
+    assert stored.tool_calls[-1].tool == "training_agent_approval"
+    assert stored.tool_calls[-1].outcome == "failed"
+
+
+def test_approval_endpoint_records_decision_and_validates_state(monkeypatch):
+    runs = _approval_memory_store(monkeypatch)
+    _capture_execute_enqueue(monkeypatch)
+    runs["train_agent_approval_api"] = TrainingAgentRun(
+        run_id="train_agent_approval_api",
+        status="awaiting_approval",
+        phase="plan",
+        request=TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
+        approval=TrainingAgentApproval(stage="execute", status="pending"),
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/training-agent/runs/train_agent_approval_api/approval",
+        json={"decision": "approve", "decided_by": "api-user", "note": "允许训练"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "executing"
+    assert payload["phase"] == "execute"
+    assert payload["approval"]["status"] == "approved"
+    assert payload["approval"]["decided_by"] == "api-user"
+
+    conflict = client.post(
+        "/api/training-agent/runs/train_agent_approval_api/approval",
+        json={"decision": "reject"},
+    )
+    assert conflict.status_code == 400
+    assert "not awaiting approval" in conflict.json()["detail"]
+
+    missing = client.post(
+        "/api/training-agent/runs/missing_run/approval",
+        json={"decision": "approve"},
+    )
+    assert missing.status_code == 404
 
 
 def test_analysis_reports_failed_job(monkeypatch):
@@ -555,6 +823,8 @@ def test_llm_planner_failure_falls_back(monkeypatch):
 
 
 def test_native_tool_agent_discovers_and_submits(monkeypatch):
+    _approval_memory_store(monkeypatch)
+    queued = _capture_execute_enqueue(monkeypatch)
     dataset = _dataset("native_ds", count=1800)
     monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
     monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _: dataset)
@@ -609,16 +879,26 @@ def test_native_tool_agent_discovers_and_submits(monkeypatch):
         on_event=lambda event, payload: events.append((event, payload)),
     )
 
-    assert run.status == "submitted"
+    assert run.status == "awaiting_approval"
+    assert run.phase == "plan"
     assert run.plan is not None and run.plan.planner == "ollama-native-tools"
     assert run.plan.hyper_params.base_weights == "yolo11s.pt"
-    assert run.job_id == "native_job"
+    assert run.approval is not None and run.approval.status == "pending"
+    assert run.job_id is None and captured == [] and queued == []
+    assert any(event == "decision" for event, _payload in events)
+    assert any(event == "reasoning" and payload["node"] == "decision" for event, payload in events)
+    assert any(event == "approval_required" and payload["stage"] == "execute" for event, payload in events)
+
+    training_agent.decide_training_agent_approval(run.run_id, decision="approve", decided_by="qa")
+    assert queued and queued[0][0] == [run.run_id]
+    executed = training_agent.resume_training_agent_execution(run.run_id, submitter=submit)
+    assert executed.status == "submitted"
+    assert executed.job_id == "native_job"
     assert len(captured) == 1
-    successful = [call.tool for call in run.tool_calls if call.outcome == "succeeded"]
+    successful = [call.tool for call in executed.tool_calls if call.outcome == "succeeded"]
     assert successful.count("submit_yolo_training") == 1
     assert "export_yolo_dataset" in successful
-    assert any(event == "decision" for event, _ in events)
-    assert any(event == "reasoning" and payload["node"] == "decision" for event, payload in events)
+    assert any(call.tool == "training_agent_approval" and call.outcome == "succeeded" for call in executed.tool_calls)
 
 
 def test_native_tool_agent_recovers_plain_text_without_repeating_discovery(monkeypatch):
@@ -774,6 +1054,155 @@ def test_native_tool_agent_rejects_unapproved_weights_and_stops(monkeypatch):
     assert planner.calls == 2
 
 
+def _native_plan_env(monkeypatch, dataset):
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: dataset)
+    monkeypatch.setattr(training_agent.dataset_version_store, "root", lambda: Path("datasets.json"))
+    monkeypatch.setattr(training_agent.experiment_store, "root", lambda: Path("experiments.json"))
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True, "recommended_device": "0"})
+    monkeypatch.setattr(training_agent, "history_snapshot", lambda *_args, **_kwargs: {"experiments": [], "best_baseline_experiment_id": None})
+
+
+def _native_message(calls):
+    class Message:
+        content = ""
+
+        def __init__(self, tool_calls):
+            self.tool_calls = tool_calls
+
+    return Message(calls)
+
+
+def _discovery_batch():
+    return [
+        {"id": "d", "name": "list_dataset_versions", "args": {"scope": "training_ready"}},
+        {"id": "q", "name": "inspect_dataset_quality", "args": {"scope": "training_candidates"}},
+        {"id": "r", "name": "inspect_training_runtime", "args": {"scope": "all"}},
+        {"id": "h", "name": "list_training_history", "args": {"scope": "same_task_and_dataset_lineage"}},
+    ]
+
+
+def _valid_final_args(dataset_id: str, **overrides):
+    payload = {
+        "dataset_id": dataset_id, "base_weights": "yolo11n.pt", "epochs": 12,
+        "imgsz": 640, "batch": 8, "lr0": 0.005, "patience": 6,
+        "rationale": "先补齐证据再提交完整配置。",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_native_tool_agent_self_heals_unknown_tool_and_premature_final_action(monkeypatch):
+    dataset = _dataset("heal_ds", count=1200)
+    _native_plan_env(monkeypatch, dataset)
+
+    class Planner:
+        def __init__(self):
+            self.turn = 0
+            self.seen_messages = []
+
+        def invoke_tool_step(self, messages, _tools):
+            self.turn += 1
+            self.seen_messages = list(messages)
+            if self.turn == 1:
+                return _native_message([{"id": "unknown", "name": "inspect_gpu_memory", "args": {}}])
+            if self.turn == 2:
+                return _native_message([{"id": "early", "name": "finalize_training_plan", "args": _valid_final_args(dataset.dataset_id)}])
+            if self.turn == 3:
+                return _native_message(_discovery_batch())
+            return _native_message([{"id": "final", "name": "finalize_training_plan", "args": _valid_final_args(dataset.dataset_id)}])
+
+    planner = Planner()
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: planner)
+
+    run = run_training_agent(TrainingAgentRequest(task="water_leak", mode="plan"))
+
+    assert run.status == "planned"
+    assert planner.turn == 4
+    tool_messages = [message for message in planner.seen_messages if getattr(message, "tool_call_id", None)]
+    assert any("unknown training tool" in str(message.content) for message in tool_messages)
+    assert any("required discovery tools not called" in str(message.content) for message in tool_messages)
+    assert all('"recoverable": true' in str(message.content) for message in tool_messages if "error" in str(message.content))
+    failed = [call for call in run.tool_calls if call.outcome == "failed"]
+    assert {call.tool for call in failed} == {"inspect_gpu_memory", "finalize_training_plan"}
+    recoveries = [call for call in run.tool_calls if call.tool == "training_agent_tool_recovery"]
+    assert [call.result["attempt"] for call in recoveries] == [1, 2]
+    assert run.plan is not None and run.plan.hyper_params.imgsz == 640
+
+
+def test_native_tool_agent_self_heals_invalid_final_arguments(monkeypatch):
+    dataset = _dataset("arg_heal_ds", count=1200)
+    _native_plan_env(monkeypatch, dataset)
+
+    class Planner:
+        def __init__(self):
+            self.turn = 0
+
+        def invoke_tool_step(self, _messages, _tools):
+            self.turn += 1
+            if self.turn == 1:
+                return _native_message(_discovery_batch())
+            if self.turn == 2:
+                args = _valid_final_args(dataset.dataset_id)
+                args.pop("rationale")
+                return _native_message([{"id": "schema_bad", "name": "finalize_training_plan", "args": args}])
+            if self.turn == 3:
+                return _native_message([{
+                    "id": "space_bad", "name": "finalize_training_plan",
+                    "args": _valid_final_args(dataset.dataset_id, imgsz=500),
+                }])
+            return _native_message([{"id": "good", "name": "finalize_training_plan", "args": _valid_final_args(dataset.dataset_id)}])
+
+    planner = Planner()
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: planner)
+
+    run = run_training_agent(TrainingAgentRequest(task="water_leak", mode="plan"))
+
+    assert run.status == "planned"
+    assert planner.turn == 4
+    failed = [call for call in run.tool_calls if call.outcome == "failed"]
+    assert len(failed) == 2
+    assert "ValidationError" in failed[0].summary
+    assert "decision violates registered decision space" in failed[1].summary
+    assert "approved YOLO allowlist" not in failed[1].summary
+    recoveries = [call for call in run.tool_calls if call.tool == "training_agent_tool_recovery"]
+    assert len(recoveries) == 2
+    # Rejected final actions must not leave duplicate rank/decision records.
+    assert sum(call.tool == "rank_training_candidate" for call in run.tool_calls) == 1
+    assert run.plan is not None and run.plan.hyper_params.imgsz == 640
+
+
+def test_native_tool_agent_stops_after_recoverable_error_budget(monkeypatch):
+    dataset = _dataset("budget_ds", count=1200)
+    _native_plan_env(monkeypatch, dataset)
+
+    class Planner:
+        def __init__(self):
+            self.turn = 0
+
+        def invoke_tool_step(self, _messages, _tools):
+            self.turn += 1
+            if self.turn == 1:
+                return _native_message(_discovery_batch())
+            return _native_message([{
+                "id": f"bad_{self.turn}", "name": "finalize_training_plan",
+                "args": _valid_final_args(dataset.dataset_id, imgsz=500),
+            }])
+
+    planner = Planner()
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: planner)
+
+    run = run_training_agent(TrainingAgentRequest(task="water_leak", mode="plan"))
+
+    assert run.status == "failed"
+    assert run.plan is None
+    assert planner.turn == 5
+    assert "decision violates registered decision space" in (run.error or "")
+    recoveries = [call for call in run.tool_calls if call.tool == "training_agent_tool_recovery"]
+    assert len(recoveries) == 3
+    assert [call.result["attempt"] for call in recoveries] == [1, 2, 3]
+
+
 def test_native_result_reviewer_uses_metrics_tool(monkeypatch):
     class Message:
         def __init__(self, calls):
@@ -898,6 +1327,53 @@ def test_refresh_queues_holdout_evaluation_after_successful_resume(monkeypatch):
     assert queued == [job.job_id]
     assert experiment.status == "evaluating"
     assert experiment.evidence["holdout_evaluation_status"] == "queued"
+
+
+def test_refresh_clears_stale_error_when_resumed_training_job_is_active(monkeypatch):
+    run = TrainingAgentRun(
+        run_id="resumed_active_run",
+        status="failed",
+        error="Training cancelled: previous attempt",
+        request=TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
+        job_id="resumed_active_job",
+    )
+    job = TrainingJob(
+        job_id="resumed_active_job",
+        dataset_id="ds",
+        status="running",
+        execution_backend="celery",
+        celery_task_id="resumed-active-task",
+        result_metrics={},
+    )
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda _run_id: run)
+    monkeypatch.setattr(training_agent.training_job_store, "get", lambda _job_id: job)
+
+    refreshed = training_agent.refresh_training_agent_run(run.run_id)
+
+    assert refreshed.status == "submitted"
+    assert refreshed.error is None
+
+
+def test_refresh_surfaces_error_from_failed_training_job(monkeypatch):
+    run = TrainingAgentRun(
+        run_id="failed_job_run",
+        status="submitted",
+        request=TrainingAgentRequest(task="water_leak", mode="execute", use_llm_planner=False),
+        job_id="failed_job",
+    )
+    job = TrainingJob(
+        job_id="failed_job",
+        dataset_id="ds",
+        status="failed",
+        error_message="CUDA out of memory during epoch 2",
+    )
+    monkeypatch.setattr(training_agent.training_agent_run_store, "get", lambda _run_id: run)
+    monkeypatch.setattr(training_agent.training_job_store, "get", lambda _job_id: job)
+
+    refreshed = training_agent.refresh_training_agent_run(run.run_id)
+
+    assert refreshed.status == "failed"
+    assert refreshed.error == "CUDA out of memory during epoch 2"
 
 
 def test_separated_protocol_accepts_training_versions_internal_val() -> None:
@@ -1198,6 +1674,83 @@ def test_json_contract_mode_uses_one_llm_decision_without_native_tool_probe(monk
         call.tool for call in run.tool_calls
         if call.tool in {"list_dataset_versions", "inspect_training_runtime", "list_training_history"}
     ] == ["list_dataset_versions", "inspect_training_runtime", "list_training_history"]
+
+
+def test_json_contract_final_plan_enforces_batch_floor(monkeypatch):
+    dataset = _dataset("batch_floor_ds")
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True})
+    monkeypatch.setattr(training_agent, "history_snapshot", lambda *_args, **_kwargs: {"experiments": []})
+
+    class Planner:
+        model_config = {"tool_call_mode": "json_contract"}
+        policy = {}
+
+        def invoke_tool_step(self, *_args, **_kwargs):
+            pytest.fail("json_contract capability mode must not probe native tool calling")
+
+        def invoke_json(self, _system, _human, **kwargs):
+            proposal = {
+                "dataset_id": dataset.dataset_id, "base_weights": "yolov8n.pt",
+                "epochs": 2, "imgsz": 320, "batch": 1, "lr0": 0.015,
+                "patience": 2, "rationale": "显存保守，先以小批量试跑验证配置。",
+            }
+            kwargs["validator"](proposal)
+            invocation = type("Invocation", (), {
+                "model_name": "qwen3:4b", "attempts": 1, "elapsed_ms": 10,
+            })()
+            return proposal, invocation
+
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: Planner())
+
+    run = run_training_agent(TrainingAgentRequest(
+        task="water_leak", mode="plan",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=16),
+    ))
+
+    assert run.status == "planned"
+    assert run.plan is not None
+    assert run.plan.hyper_params.batch == 8
+
+    request = TrainingAgentRequest(
+        task="water_leak", mode="plan",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=16),
+    )
+    _dataset_version, direct_plan = training_agent._validated_tool_plan(request, {
+        "dataset_id": dataset.dataset_id, "base_weights": "yolov8n.pt", "epochs": 2,
+        "imgsz": 320, "batch": 1, "lr0": 0.015, "patience": 2,
+        "warmup_epochs": 1.0, "rationale": "显存保守，先以小批量试跑验证配置。",
+    })
+    assert direct_plan.hyper_params.batch == 8
+    assert direct_plan.planner_trace["batch_floor_applied"] == 8
+
+
+def test_llm_planner_refine_enforces_batch_floor(monkeypatch):
+    dataset = _dataset("refine_floor_ds", count=1800)
+    monkeypatch.setattr(training_agent.dataset_version_store, "list", lambda: [dataset])
+    monkeypatch.setattr(training_agent.dataset_version_store, "get", lambda _id: dataset)
+    monkeypatch.setattr(training_agent, "runtime_snapshot", lambda: {"cuda_available": True})
+
+    class FakePlanner:
+        def invoke_json(self, *_args, **kwargs):
+            payload = {
+                "dataset_id": dataset.dataset_id, "base_weights": "yolov8n.pt", "epochs": 2,
+                "imgsz": 320, "batch": 1, "lr0": 0.01, "patience": 2,
+                "warmup_epochs": 1.0, "rationale": "使用小批量控制显存占用。",
+            }
+            kwargs["validator"](payload)
+            invocation = type("Invocation", (), {"model_name": "qwen3:8b", "attempts": 1, "elapsed_ms": 20})()
+            return payload, invocation
+
+    monkeypatch.setattr(training_agent, "build_training_planner_llm", lambda: FakePlanner())
+    plan, _calls = build_training_plan(TrainingAgentRequest(
+        task="water_leak",
+        constraints=TrainingAgentConstraints(max_epochs=2, max_batch=16),
+    ))
+
+    assert plan.hyper_params.batch == 8
+    assert plan.planner_trace.get("batch_floor_applied") == 8
 
 
 def test_json_contract_result_reviewer_uses_one_schema_call_without_native_probe(monkeypatch):

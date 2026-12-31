@@ -33,7 +33,7 @@ async def upload_image(file: UploadFile = File(...)) -> dict[str, str]:
     upload_dir = PROJECT_ROOT / "data" / "uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
 
-    suffix = Path(file.filename or  "").suffix.lower()
+    suffix = Path(file.filename or "").suffix.lower()
     if suffix not in (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"):
         await file.close()
         raise HTTPException(status_code=400, detail="Invalid file type")

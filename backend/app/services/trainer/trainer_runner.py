@@ -608,10 +608,6 @@ def run_training_job(
     return job
 
 
-def is_ultralytics_installed() -> bool:
-    return _ultralytics_available()
-
-
 def runtime_snapshot() -> dict[str, object]:
     cuda_available, cuda_count = _torch_cuda_state()
     snapshot: dict[str, object] = {

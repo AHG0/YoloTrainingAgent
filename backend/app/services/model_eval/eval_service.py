@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import uuid
 
+from backend.app import observability_langfuse as lf
+from backend.app.core.model_registry import get_model_registry
 from backend.app.models.model_eval import (
     DeploymentSuggestion,
     EvalMetric,
     ModelEvalReport,
     VersionComparison,
 )
-from backend.app.services.model_eval.deployment_gate import decide_deployment
+from backend.app.services.model_eval.deployment_gate import (
+    DEFAULT_MAX_RELATIVE_MAP_DROP,
+    DEFAULT_MIN_MAP50_95,
+    DEFAULT_SEVERE_RELATIVE_MAP_DROP,
+    candidate_wins,
+    decide_deployment,
+)
 from backend.app.services.model_eval.error_extractor import extract_error_cases
 from backend.app.services.model_eval.eval_runner import YoloEvalResult, YoloEvaluationRunner
 from backend.app.stores import dataset_version_store, error_case_store, eval_metric_store, model_version_store
@@ -52,6 +60,72 @@ def run_model_evaluation(
     runner: YoloEvaluationRunner | None = None,
     report_id: str | None = None,
 ) -> ModelEvalReport:
+    """Evaluate a release candidate and report the gate verdict to Langfuse."""
+    resolved_report_id = report_id or _new_report_id()
+    trace_id = lf.trace_id_for(resolved_report_id)
+    with lf.observation(
+        "release_gate_evaluation",
+        as_type="evaluator",
+        trace_id=trace_id,
+        input={
+            "report_id": resolved_report_id,
+            "candidate_model_id": candidate_model_id,
+            "base_model_id": base_model_id,
+            "holdout_dataset_id": holdout_dataset_id,
+        },
+        metadata={
+            "report_id": resolved_report_id,
+            "candidate_model_id": candidate_model_id,
+            "holdout_dataset_id": holdout_dataset_id,
+        },
+    ) as span:
+        report = _run_model_evaluation_impl(
+            candidate_model_id=candidate_model_id,
+            base_model_id=base_model_id,
+            holdout_dataset_id=holdout_dataset_id,
+            critical_classes=critical_classes,
+            runner=runner,
+            report_id=resolved_report_id,
+        )
+        if span is not None:
+            span.update(output={
+                "decision": report.deployment_decision,
+                "gate_reasons": report.gate_reasons,
+                "candidate_wins": report.version_comparison.candidate_wins,
+                "metric_deltas": report.version_comparison.metric_deltas,
+            })
+            lf.score(
+                trace_id=trace_id,
+                name="gate_decision",
+                value=report.deployment_decision or "unknown",
+            )
+            lf.score(
+                trace_id=trace_id,
+                name="candidate_wins",
+                value=bool(report.version_comparison.candidate_wins),
+            )
+            lf.score(
+                trace_id=trace_id,
+                name="map50_95_delta",
+                value=float(report.version_comparison.metric_deltas.get("map50_95_delta", 0.0)),
+            )
+            lf.score(
+                trace_id=trace_id,
+                name="release_blind_protocol",
+                value=bool(report.audit.get("holdout_blind")),
+            )
+        return report
+
+
+def _run_model_evaluation_impl(
+    *,
+    candidate_model_id: str,
+    base_model_id: str,
+    holdout_dataset_id: str,
+    critical_classes: list[str] | None = None,
+    runner: YoloEvaluationRunner | None = None,
+    report_id: str | None = None,
+) -> ModelEvalReport:
     if candidate_model_id == base_model_id:
         raise ValueError("candidate and base model must be different versions")
     candidate = model_version_store.get(candidate_model_id)
@@ -63,14 +137,22 @@ def run_model_evaluation(
     holdout = dataset_version_store.get(holdout_dataset_id)
     if holdout is None:
         raise ValueError(f"holdout dataset not found: {holdout_dataset_id}")
-    if not holdout.is_holdout_locked or holdout.purpose != "holdout":
-        raise ValueError(f"dataset is not a locked holdout-only version: {holdout_dataset_id}")
+    if (
+        not holdout.is_holdout_locked
+        or holdout.purpose != "holdout"
+        or holdout.evaluation_role != "release"
+        or not holdout.blind
+    ):
+        raise ValueError(
+            f"dataset is not a locked, blind release holdout: {holdout_dataset_id}"
+        )
     if candidate.task != base.task or candidate.task != holdout.task:
         raise ValueError(
             f"task mismatch: candidate={candidate.task}, base={base.task}, holdout={holdout.task}"
         )
 
     report_id = report_id or _new_report_id()
+    _assert_release_holdout_unused(candidate_model_id, holdout_dataset_id, report_id)
     runner = runner or YoloEvaluationRunner()
     base_result = runner.evaluate(base, holdout)
     candidate_result = runner.evaluate(candidate, holdout)
@@ -90,12 +172,18 @@ def run_model_evaluation(
     false_negative_count = sum(1 for case in candidate_cases if case.error_type == "false_negative")
     base_false_negative_count = sum(1 for case in base_cases if case.error_type == "false_negative")
 
+    gate_policy = get_model_registry().policy("model_eval", {}).get("deployment_gate") or {}
     gate = decide_deployment(
         base=base_result,
         candidate=candidate_result,
         base_false_negative_count=base_false_negative_count,
         candidate_false_negative_count=false_negative_count,
         critical_classes=critical_classes or holdout.classes,
+        min_map50_95=float(gate_policy.get("min_candidate_map50_95", DEFAULT_MIN_MAP50_95)),
+        max_relative_drop=float(gate_policy.get("max_relative_map_drop", DEFAULT_MAX_RELATIVE_MAP_DROP)),
+        severe_relative_drop=float(
+            gate_policy.get("severe_relative_map_drop", DEFAULT_SEVERE_RELATIVE_MAP_DROP)
+        ),
     )
 
     candidate_metric = _to_metric(
@@ -125,7 +213,7 @@ def run_model_evaluation(
         base_version_id=base.version_id,
         candidate_version_id=candidate.version_id,
         metric_deltas=deltas,
-        candidate_wins=gate.decision == "allow",
+        candidate_wins=candidate_wins(base_result.map50_95, candidate_result.map50_95),
         rationale="；".join(gate.reasons) if gate.reasons else "全部发布门禁均已通过。",
     )
     suggestion_decision = {
@@ -158,10 +246,31 @@ def run_model_evaluation(
             "candidate_error_count": len(candidate_cases),
             "candidate_false_negative_count": false_negative_count,
             "base_false_negative_count": base_false_negative_count,
+            "holdout_evaluation_role": holdout.evaluation_role,
+            "holdout_blind": holdout.blind,
         },
     )
     model_eval_report_store.upsert(report)
     return report
+
+
+def _assert_release_holdout_unused(
+    candidate_model_id: str, holdout_dataset_id: str, report_id: str
+) -> None:
+    """一个 blind release holdout 只用于一次放行评估，且同一候选不得重复评测。"""
+    for existing in model_eval_report_store.list():
+        if existing.holdout_dataset_id != holdout_dataset_id or existing.report_id == report_id:
+            continue
+        if existing.candidate_version_id == candidate_model_id:
+            raise ValueError(
+                f"release holdout {holdout_dataset_id} was already evaluated for "
+                f"{candidate_model_id}: report={existing.report_id}"
+            )
+        if existing.deployment_decision == "allow":
+            raise ValueError(
+                f"release holdout {holdout_dataset_id} is sealed by allowed report "
+                f"{existing.report_id}; cannot evaluate another candidate"
+            )
 
 
 def _summary(decision: str, deltas: dict[str, float], error_count: int) -> str:

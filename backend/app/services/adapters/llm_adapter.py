@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
+from backend.app import observability_langfuse as lf
 from backend.app.core.model_registry import ModelRegistry, get_model_registry
 
 
@@ -115,14 +117,36 @@ class LLMAdapter:
     def model_name(self) -> str:
         return str(self.model_config.get("model_name", "unknown"))
 
+    @contextmanager
+    def _generation(self, name: str, input: Any) -> Iterator[Any | None]:
+        with lf.observation(
+            name,
+            as_type="generation",
+            input=input,
+            model=self.model_name,
+            metadata={"role": self.role, "active_key": self.active_key[:100]},
+        ) as gen:
+            try:
+                yield gen
+            except Exception as exc:
+                if gen is not None:
+                    gen.update(level="ERROR", status_message=_preview(str(exc), 180))
+                raise
+
     def invoke_text(self, system_prompt: str, human_prompt: str) -> LLMInvocation:
         import time
 
         started = time.perf_counter()
-        response = self._chat.invoke([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=human_prompt),
-        ])
+        with self._generation(
+            "llm.invoke_text",
+            {"system": _preview(system_prompt, 2000), "human": _preview(human_prompt, 2000)},
+        ) as gen:
+            response = self._chat.invoke([
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=human_prompt),
+            ])
+            if gen is not None:
+                gen.update(output=_preview(response.content or "", 2000))
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return LLMInvocation(
             raw_text=(response.content or "").strip(),
@@ -143,7 +167,11 @@ class LLMAdapter:
         Keeping execution outside the adapter makes the caller responsible for
         authorization, validation, idempotency, and audit logging.
         """
-        return self._chat.bind_tools(tools).invoke(messages)
+        with self._generation("llm.invoke_tool_step", {"tools": [tool.get("name") for tool in tools]}) as gen:
+            response = self._chat.bind_tools(tools).invoke(messages)
+            if gen is not None:
+                gen.update(output=_preview(str(response.content or ""), 2000))
+        return response
 
     def stream_text(
         self,
@@ -156,16 +184,22 @@ class LLMAdapter:
 
         started = time.perf_counter()
         chunks: list[str] = []
-        for chunk in self._chat.stream([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=human_prompt),
-        ]):
-            content = chunk.content or ""
-            if not isinstance(content, str):
-                content = str(content)
-            if content:
-                chunks.append(content)
-                on_token(content)
+        with self._generation(
+            "llm.stream_text",
+            {"system": _preview(system_prompt, 2000), "human": _preview(human_prompt, 2000)},
+        ) as gen:
+            for chunk in self._chat.stream([
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=human_prompt),
+            ]):
+                content = chunk.content or ""
+                if not isinstance(content, str):
+                    content = str(content)
+                if content:
+                    chunks.append(content)
+                    on_token(content)
+            if gen is not None:
+                gen.update(output=_preview("".join(chunks), 2000))
         return LLMInvocation(
             raw_text="".join(chunks).strip(),
             attempts=1,
@@ -215,10 +249,16 @@ class LLMAdapter:
                     f"Previous output preview: {_preview(last_text, 320)}\n"
                     "Keep every string concise and ensure the JSON object is closed."
                 )
-            response = self._chat.invoke([
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=prompt),
-            ], format=response_schema or "json")
+            with self._generation(
+                "llm.invoke_json",
+                {"system": _preview(system_prompt, 2000), "human": _preview(prompt, 2000), "attempt": attempt},
+            ) as gen:
+                response = self._chat.invoke([
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=prompt),
+                ], format=response_schema or "json")
+                if gen is not None:
+                    gen.update(output=_preview(response.content or "", 2000))
             last_text = (response.content or "").strip()
             try:
                 payload = extract_json_block(last_text)

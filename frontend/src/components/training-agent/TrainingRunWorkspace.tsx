@@ -21,7 +21,7 @@ import {
 const TASKS = TRAINING_TASKS;
 const TASK_LABELS = TRAINING_TASK_LABELS;
 
-export function TrainingRunWorkspace({ selected, job, logs, liveStages, liveTools, liveOutput, liveDecision, liveReasoning, datasets, decisionSpace, submitting, resuming, submitError, jobLoadError, configLocked, onSubmit, onRefresh, onResume, onOpenResults }: {
+export function TrainingRunWorkspace({ selected, job, logs, liveStages, liveTools, liveOutput, liveDecision, liveReasoning, datasets, decisionSpace, submitting, resuming, deciding, submitError, jobLoadError, configLocked, onSubmit, onRefresh, onResume, onDecide, onOpenResults }: {
   selected: TrainingAgentRun | null;
   job: TrainingJob | null;
   logs: string[];
@@ -34,12 +34,14 @@ export function TrainingRunWorkspace({ selected, job, logs, liveStages, liveTool
   liveReasoning: ReasoningEvent[];
   submitting: boolean;
   resuming: boolean;
+  deciding: boolean;
   submitError: string | null;
   jobLoadError: string | null;
   configLocked: boolean;
   onSubmit: (values: TrainingAgentRequest) => Promise<void>;
   onRefresh: () => Promise<void>;
   onResume: () => Promise<void>;
+  onDecide: (decision: "approve" | "reject") => void;
   onOpenResults: () => void;
 }) {
   const { message } = AntApp.useApp();
@@ -222,6 +224,22 @@ export function TrainingRunWorkspace({ selected, job, logs, liveStages, liveTool
           {!selected && !submitting && !submitError && !liveOutput ? <HarnessEmptyState /> : (
             <Space orientation="vertical" size={16} style={{ width: "100%" }}>
               <RunHeader run={selected} job={job} submitting={submitting} />
+              {(selected?.status === "awaiting_approval" || selected?.status === "planned") && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  title={selected.status === "awaiting_approval" ? "方案已冻结，等待人工审批（plan → execute）" : "plan 阶段已完成，尚未进入 execute 阶段"}
+                  description={selected.status === "awaiting_approval"
+                    ? "批准后才会创建实验、导出数据集并提交 GPU 训练；拒绝则本次运行终止且不占用训练资源。"
+                    : "批准后将基于当前已冻结方案进入 execute 阶段并提交训练。"}
+                  action={<Space wrap>
+                    <Button type="primary" loading={deciding} onClick={() => onDecide("approve")}>
+                      {selected.status === "awaiting_approval" ? "批准执行" : "基于方案执行训练"}
+                    </Button>
+                    <Button danger disabled={deciding} onClick={() => onDecide("reject")}>拒绝</Button>
+                  </Space>}
+                />
+              )}
               {submitError && <Alert type="error" showIcon title="自主训练启动失败" description={submitError} action={<Button size="small" onClick={() => form.submit()}>重试</Button>} />}
               {jobLoadError && <Alert type="warning" showIcon title="实时状态暂时不可用" description={jobLoadError} />}
               {selected?.error && <Alert type="error" showIcon title="运行失败" description={selected.error} />}

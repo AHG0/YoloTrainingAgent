@@ -16,6 +16,10 @@ def _new_campaign_id() -> str:
     return f"campaign_{uuid.uuid4().hex[:12]}"
 
 
+def _new_thread_id() -> str:
+    return f"thread_{uuid.uuid4().hex[:12]}"
+
+
 class TrainingAgentConstraints(BaseModel):
     max_epochs: int = Field(default=100, ge=1, le=500)
     max_batch: int = Field(default=32, ge=1, le=256)
@@ -27,9 +31,22 @@ class TrainingAgentConstraints(BaseModel):
 class TrainingAgentRequest(BaseModel):
     task: Literal["person_detect", "water_leak", "sleep", "fall", "ppe", "custom"]
     campaign_id: str = Field(default_factory=_new_campaign_id, min_length=1, max_length=100)
+    # Conversation thread the run belongs to. When omitted the campaign id is
+    # used, which keeps historical runs groupable without a migration.
+    thread_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$",
+    )
     objective: str = "maximize balanced detection quality"
     dataset_id: str | None = None
     mode: Literal["plan", "execute"] = "plan"
+    # ``manual`` pauses execute-mode runs at the plan→execute boundary until a
+    # human approves the frozen plan. ``auto`` is reserved for bounded internal
+    # orchestrators (benchmarks, synchronous acceptance scripts) and records an
+    # explicit policy approval for audit.
+    approval_policy: Literal["manual", "auto"] = "manual"
     use_llm_planner: bool = True
     constraints: TrainingAgentConstraints = Field(default_factory=TrainingAgentConstraints)
     holdout_dataset_id: str | None = None
@@ -98,11 +115,69 @@ class TrainingResultAnalysis(BaseModel):
     ready_for_review: bool = False
 
 
+class TrainingAgentApproval(BaseModel):
+    """Human decision that gates the transition from the plan to execute phase."""
+
+    approval_id: str = Field(default_factory=lambda: f"approval_{uuid.uuid4().hex[:12]}")
+    stage: Literal["execute"] = "execute"
+    status: Literal["pending", "approved", "rejected"] = "pending"
+    requested_at: str = Field(default_factory=now_iso)
+    decided_at: str | None = None
+    decided_by: str | None = None
+    note: str = ""
+
+
+class TrainingAgentApprovalDecision(BaseModel):
+    decision: Literal["approve", "reject"]
+    note: str = Field(default="", max_length=1000)
+    decided_by: str | None = Field(default=None, max_length=100)
+
+
+class TrainingAgentThread(BaseModel):
+    """A conversation thread that groups runs and remembers earlier turns."""
+
+    thread_id: str = Field(default_factory=_new_thread_id, min_length=1, max_length=100)
+    title: str = "新对话"
+    task: str = "custom"
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+    last_run_id: str | None = None
+    last_status: str | None = None
+    run_ids: list[str] = Field(default_factory=list)
+    run_count: int = 0
+    message_count: int = 0
+    summary: str = ""
+    summarized_message_count: int = 0
+
+
+class TrainingAgentMessage(BaseModel):
+    """One persisted user or assistant turn inside a conversation thread."""
+
+    message_id: str
+    thread_id: str
+    role: Literal["user", "assistant"]
+    content: str = ""
+    run_id: str | None = None
+    created_at: str = Field(default_factory=now_iso)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class TrainingAgentRun(BaseModel):
     run_id: str
-    status: Literal["planning", "planned", "submitted", "completed", "failed"]
+    status: Literal[
+        "planning",
+        "planned",
+        "awaiting_approval",
+        "executing",
+        "rejected",
+        "submitted",
+        "completed",
+        "failed",
+    ]
     request: TrainingAgentRequest
+    phase: Literal["plan", "execute"] = "plan"
     plan: TrainingPlan | None = None
+    approval: TrainingAgentApproval | None = None
     job_id: str | None = None
     experiment_id: str | None = None
     analysis: TrainingResultAnalysis | None = None
@@ -113,3 +188,9 @@ class TrainingAgentRun(BaseModel):
     error: str | None = None
     created_at: str = Field(default_factory=now_iso)
     updated_at: str = Field(default_factory=now_iso)
+
+
+class TrainingAgentThreadDetail(BaseModel):
+    thread: TrainingAgentThread
+    messages: list[TrainingAgentMessage] = Field(default_factory=list)
+    runs: list[TrainingAgentRun] = Field(default_factory=list)

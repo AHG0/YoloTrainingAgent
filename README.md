@@ -103,7 +103,7 @@ DATABASE_URL=mysql+pymysql://gdsagent:change_me@127.0.0.1:3307/gdsagent?charset=
 LLM_PROVIDER=ollama
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 LLM_MODEL=qwen3:8b
-TRAINING_AGENT_LLM_MODEL=qwen3:4b
+TRAINING_AGENT_LLM_MODEL=qwen3:8b
 EMBEDDING_MODEL=bge-m3
 VLM_MODEL_KEY=ollama_llava_phi3
 
@@ -133,11 +133,13 @@ RAG_TOP_K=3
 
 ### 5. 安装 Ollama 模型
 
-训练 Agent 最小依赖：
+训练 Agent 最小依赖（原生 Tool Calling 多轮发现）：
 
 ```powershell
-ollama pull qwen3:4b
+ollama pull qwen3:8b
 ```
+
+显存或算力受限时，可在 `configs/agent.yaml` 的 `ollama_qwen3_8b_training` 中把 `tool_call_mode` 改为 `json_contract` 并拉 `qwen3:4b`，回退到受控单次 JSON 决策。
 
 如需启用告警分析、RAG 和视觉检查，再安装：
 
@@ -338,7 +340,7 @@ Invoke-RestMethod http://127.0.0.1:11434/api/tags
 ollama list
 ```
 
-列表中应包含 `.env` 的 `TRAINING_AGENT_LLM_MODEL`，默认是 `qwen3:4b`。
+列表中应包含 `.env` 的 `TRAINING_AGENT_LLM_MODEL`，默认是 `qwen3:8b`。
 
 ### 4. 前端页面
 
@@ -399,8 +401,9 @@ Invoke-RestMethod `
 3. 选择独立的 `evaluation_role=release`、`blind=true` 发布 Holdout；
 4. 设置单轮 Epoch、Batch、总 Epoch、GPU 小时、失败轮次和无提升耐心预算；
 5. 选择“执行”并启动 Training Agent；
-6. Agent 在开发验证集上进行 LLM/Optuna 混合多轮优化，发布 Holdout 不进入规划上下文；
-7. 达到预算、连续无提升或失败阈值后停止，最佳候选再进入独立发布门禁。
+6. Run 先完成只读 plan 阶段并停在 `awaiting_approval`，在运行详情或聊天页点击“批准执行”后才进入 execute 阶段；拒绝则直接终止且不占用训练资源；
+7. Agent 在开发验证集上进行 LLM/Optuna 混合多轮优化，发布 Holdout 不进入规划上下文；
+8. 达到预算、连续无提升或失败阈值后停止，最佳候选再进入独立发布门禁。
 
 执行前后端会比较训练集、开发验证集与发布 Holdout 的样本 ID、绝对路径和 SHA-256 内容哈希。任何重叠或无法完成的外部数据检查都会阻止真实训练，避免发布指标泄漏。
 
@@ -412,7 +415,9 @@ Invoke-RestMethod `
 - `POST /api/training-agent/benchmarks/{id}/advance`：幂等推进下一个 Trial；
 - `GET /api/training-agent/benchmarks`：读取均值、95% 置信区间、配对胜负、校正后效果大小、精确符号检验、成功率、GPU 小时和单位成本效果；
 - `POST /api/training-agent/benchmarks/{id}/release-evaluate`：统计证据达标后，将冻结候选提交到 Celery 执行一次隔离发布 Holdout 盲测；
-- `POST /api/training-agent/runs/{run_id}/retry-evaluation`：训练成功但开发评估失败时复用已有权重重试，不重复消耗训练预算。
+- `POST /api/training-agent/runs/{run_id}/approval`：在 plan → execute 闸门记录人工决策（`approve` / `reject`），批准后投递 execute 阶段任务，重复投递不会重复提交训练；
+- `POST /api/training-agent/runs/{run_id}/retry-evaluation`：训练成功但开发评估失败时复用已有权重重试，不重复消耗训练预算；
+- `GET /api/training-agent/threads` / `GET /api/training-agent/threads/{thread_id}`：读取聊天线程列表及线程详情（会话消息、归属 Run 与滚动摘要），供聊天页恢复上下文；规划时线程历史以有界 `conversation_memory` 注入，只作上下文，不替代工具证据与策略校验。
 
 每个 Benchmark 同时最多提交一个真实训练 Trial，Celery 完成当前 Trial 后会自动推进下一项，不会并发争抢同一块 GPU。
 默认需要至少 5 个配对随机种子，且每个对照策略都达到该样本数后才形成发布级证据。系统同时报告小样本校正效果大小、精确符号检验和多重比较校正；样本不足或结论不稳健时只显示“证据不足”，不会把一次偶然提升包装成 Agent 优势。盲测只读取冻结候选和 `blind=true` 的发布 Holdout，不会把发布指标回流给调参；泛化差距或 Recall 未达到预设门槛时会明确拒绝发布。

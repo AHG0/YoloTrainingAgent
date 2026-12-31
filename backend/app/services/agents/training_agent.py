@@ -36,26 +36,30 @@ import math
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from filelock import FileLock
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from backend.app import observability_langfuse as lf
 from backend.app.core.time import now_beijing, now_iso
 from backend.app.models.dataset import DatasetVersion
 from backend.app.models.training import TrainingHyperParams, TrainingJob
 from backend.app.models.training_agent import (
     DatasetDecision,
     ToolCallRecord,
+    TrainingAgentApproval,
     TrainingAgentRequest,
     TrainingAgentRun,
     TrainingPlan,
     TrainingResultAnalysis,
 )
 from backend.app.services.adapters.llm_adapter import build_training_planner_llm, extract_json_block
+from backend.app.services.agents import conversation_memory
 from backend.app.services.agents.context_snapshot import sanitize_context, serialize_messages
 from backend.app.services.agents.dataset_quality import inspect_training_candidates
 from backend.app.services.agents.training_decision_space import (
@@ -87,7 +91,12 @@ from backend.app.stores import (
 )
 
 
-def _history_for_request(request: TrainingAgentRequest, dataset: DatasetVersion) -> dict[str, Any]:
+def _history_for_request(
+    request: TrainingAgentRequest,
+    dataset: DatasetVersion,
+    *,
+    exclude_run_id: str | None = None,
+) -> dict[str, Any]:
     args = (
         request.task,
         dataset_lineage_root(dataset),
@@ -111,7 +120,13 @@ def _history_for_request(request: TrainingAgentRequest, dataset: DatasetVersion)
                 if separated else None
             ),
         )
-    return {**snapshot, "campaign_memory": _campaign_exploration_context(request)}
+    history = {**snapshot, "campaign_memory": _campaign_exploration_context(request)}
+    memory = conversation_memory.conversation_memory_for_request(
+        request, exclude_run_id=exclude_run_id
+    )
+    if memory is not None:
+        history["conversation_memory"] = memory
+    return history
 
 
 def _record(
@@ -272,6 +287,7 @@ def _compact_discovery_context(
     discovery_results: dict[str, Any],
     *,
     request: TrainingAgentRequest | None = None,
+    exclude_run_id: str | None = None,
 ) -> dict[str, Any]:
     datasets = discovery_results.get("list_dataset_versions", {}).get("datasets", [])
     runtime = discovery_results.get("inspect_training_runtime", {})
@@ -288,7 +304,7 @@ def _compact_discovery_context(
             item for item in experiments
             if _history_item_is_policy_compatible(item, request)
         ]
-    return {
+    compact: dict[str, Any] = {
         "datasets": [
             {key: item.get(key) for key in ("dataset_id", "sample_count", "classes", "train_count", "val_count")}
             for item in datasets[:10]
@@ -331,6 +347,16 @@ def _compact_discovery_context(
             if request is not None else {"campaign_id": None, "rounds": []}
         ),
     }
+    memory = (
+        conversation_memory.conversation_memory_for_request(
+            request, exclude_run_id=exclude_run_id
+        )
+        if request is not None
+        else None
+    )
+    if memory is not None:
+        compact["conversation_memory"] = memory
+    return compact
 
 
 def _decision_constraints(request: TrainingAgentRequest) -> Any:
@@ -388,6 +414,18 @@ def _flat_proposal_from_hyper_params(
         "augmentation_profile": augmentation_profile,
         "rationale": rationale,
     }
+
+
+def _efficient_batch_floor(base_weights: str, imgsz: int, max_batch: int) -> int:
+    """Minimum batch that keeps an 8 GiB GPU productive for cold-start runs."""
+    weights = str(base_weights or "").lower()
+    if weights.endswith("n.pt"):
+        floor = 8 if imgsz <= 320 else 4 if imgsz <= 640 else 2
+    elif weights.endswith("s.pt"):
+        floor = 4 if imgsz <= 320 else 2
+    else:
+        floor = 2 if imgsz <= 320 else 1
+    return max(1, min(int(max_batch), floor))
 
 
 def _history_guided_candidate(
@@ -599,51 +637,21 @@ def _history_guided_candidate(
         })
         return selected, audit
 
-    # At a new evaluation protocol's cold start, the maximum allowed learning
-    # rate is an unnecessarily risky boundary choice. Preserve all semantic
-    # model/data decisions but fall back to the established YOLO prior.
-    guarded_fields: list[str] = []
-    if request.benchmark_id and str(selected.get("base_weights")) != "yolo11n.pt":
-        selected["base_weights"] = "yolo11n.pt"
-        guarded_fields.append("base_weights")
-    weights = str(selected.get("base_weights") or "").lower()
-    imgsz = int(selected.get("imgsz") or 640)
-    if weights.endswith("n.pt"):
-        efficient_batch = 8 if imgsz <= 320 else 4 if imgsz <= 640 else 2
-    elif weights.endswith("s.pt"):
-        efficient_batch = 4 if imgsz <= 320 else 2
-    else:
-        efficient_batch = 2 if imgsz <= 320 else 1
-    efficient_batch = min(request.constraints.max_batch, efficient_batch)
-    if request.benchmark_id and int(selected.get("batch") or 1) < efficient_batch:
+    # A batch of 1 leaves an 8 GiB GPU idle and turns a 2-epoch run into
+    # thousands of optimizer steps. Enforce this hardware floor on every cold
+    # start, not only on benchmark anchors (the benchmark branch returns above).
+    efficient_batch = _efficient_batch_floor(
+        selected.get("base_weights"), int(selected.get("imgsz") or 640), request.constraints.max_batch
+    )
+    if int(selected.get("batch") or 1) < efficient_batch:
         selected["batch"] = efficient_batch
-        guarded_fields.append("batch")
-    max_warmup = min(1.0, max(0.0, int(selected.get("epochs") or 1) * 0.25))
-    if request.benchmark_id and float(selected.get("warmup_epochs") or 0) > max_warmup:
-        selected["warmup_epochs"] = max_warmup
-        guarded_fields.append("warmup_epochs")
-    if guarded_fields:
-        selected["rationale"] = (
-            "冷启动采用公平且显存利用率合理的公共锚点；首轮完成后，"
-            "Agent 将依据真实 mAP50-95、Recall 与 GPU 成本自主探索。"
-        )
+        selected["rationale"] = "冷启动采用显存利用率合理的 batch 下限，避免 batch=1 造成冗余迭代。"
         audit.update({
             "applied": True,
             "mode": "cold_start_hardware_guard",
             "selected_configuration": dict(selected),
-            "reason": "统一首轮锚点并避免明显低效的 GPU 配置",
-            "changed_fields": guarded_fields,
-        })
-    lr0 = float(selected.get("lr0") or 0)
-    if request.benchmark_id and lr0 >= 0.0195:
-        selected["lr0"] = 0.01
-        selected["rationale"] = "冷启动证据不足，保留模型与分辨率决策，并采用保守 lr0=0.01 控制训练不稳定风险。"
-        audit.update({
-            "applied": True,
-            "mode": "cold_start_boundary_guard",
-            "selected_configuration": dict(selected),
-            "reason": "没有可比证据支持使用学习率上限",
-            "changed_fields": ["lr0"],
+            "reason": "避免明显低效的 GPU 配置",
+            "changed_fields": ["batch"],
         })
     return selected, audit
 
@@ -888,6 +896,79 @@ class TrainingToolExecutionError(RuntimeError):
     def __init__(self, message: str, records: list[ToolCallRecord]):
         super().__init__(message)
         self.records = list(records)
+
+
+# 【中文】原生工具循环的自主纠错预算。
+# 每轮模型可以自己决定调哪些工具；若某次调用被参数/时机校验拒绝，
+# 把结构化错误回传给模型，让它下一轮自己改参数或换工具，而不是整次 run 直接失败。
+# 但安全边界（权重白名单）和环境故障（IO/provider 异常）不在此列，仍然硬失败。
+# 纠错机会按整次 run 计数，避免模型在同一个错误上反复烧轮次。
+_MAX_NATIVE_TOOL_TURNS = 10
+_MAX_RECOVERABLE_TOOL_ERRORS = 3
+
+_RECOVERABLE_TOOL_ERROR_HINTS: tuple[tuple[str, str], ...] = (
+    (
+        "unknown training tool",
+        "Unknown tool name. Call only one of the provided tool names.",
+    ),
+    (
+        "required discovery tools not called",
+        "Call the missing read-only discovery tools first, then call the final action again.",
+    ),
+    (
+        "emitted more than one final action",
+        "Emit the final action exactly once per run.",
+    ),
+    (
+        "invalid final action for mode",
+        "Use the final action tool that matches the requested mode.",
+    ),
+    (
+        "decision violates registered decision space",
+        "Adjust every flagged field to the registered enum/bounds/multipleOf rules, then call the final action again.",
+    ),
+    (
+        "selected dataset does not exist or has the wrong task",
+        "Choose one dataset_id returned by list_dataset_versions for this task.",
+    ),
+    (
+        "selected dataset is not training-ready",
+        "Choose a different training-ready dataset returned by list_dataset_versions.",
+    ),
+    (
+        "no dataset is available for training history lookup",
+        "Call list_dataset_versions first so a valid dataset exists for history lookup.",
+    ),
+    (
+        "experiment epoch budget exceeded",
+        "Lower epochs so the campaign stays within its remaining epoch budget.",
+    ),
+)
+
+
+def _recoverable_tool_error(exc: Exception) -> str | None:
+    """Return a correction hint when the model can repair its own tool call.
+
+    ``None`` keeps the failure terminal: security boundaries (approved YOLO
+    weight allowlist), environment/IO faults, and nested execution failures
+    must never be retried by the model.
+    """
+    if isinstance(exc, TrainingToolExecutionError):
+        return None
+    text = f"{exc.__class__.__name__}: {exc}"
+    if "approved YOLO allowlist" in text:
+        return None
+    if isinstance(exc, ValidationError):
+        return (
+            "The final action arguments failed schema validation. "
+            "Fill every required field with valid types and a Chinese rationale, then call the final action again."
+        )
+    if not isinstance(exc, ValueError):
+        return None
+    for marker, hint in _RECOVERABLE_TOOL_ERROR_HINTS:
+        if marker in text:
+            return hint
+    return None
 
 
 # 【中文】数据集"能否用于训练"的硬门槛检查，是防泄漏的第一道实体闸门。
@@ -1136,6 +1217,17 @@ def _llm_refine_plan(
         payload = extract_json_block(invocation.raw_text)
         validate(payload)
     proposal = _LLMTrainingProposal.model_validate(payload)
+    batch_floor = _efficient_batch_floor(
+        proposal.base_weights, proposal.imgsz, request.constraints.max_batch
+    )
+    batch_guard_applied = proposal.batch < batch_floor
+    if batch_guard_applied:
+        proposal = proposal.model_copy(update={
+            "batch": batch_floor,
+            "rationale": (
+                f"{proposal.rationale}；冷启动 batch 下限 {batch_floor}，避免 batch=1 冗余迭代"
+            )[:240],
+        })
     dataset = dataset_version_store.get(proposal.dataset_id)
     if dataset is None:
         raise ValueError(f"planner dataset disappeared: {proposal.dataset_id}")
@@ -1169,6 +1261,7 @@ def _llm_refine_plan(
         "structured_experiment_memory": memory,
         "validation": "passed",
         "decision_space": effective_decision_space(constraints=_decision_constraints(request), dataset_ids=sorted(allowed_ids)),
+        **({"batch_floor_applied": batch_floor} if batch_guard_applied else {}),
     }
     return dataset, hp, call, invocation.model_name, proposal.rationale, trace
 
@@ -1462,6 +1555,17 @@ def _validated_tool_plan(request: TrainingAgentRequest, args: dict[str, Any]) ->
         dataset_ids=_decision_candidate_ids(request),
     )
     proposal = _LLMTrainingProposal.model_validate(normalized_payload)
+    batch_floor = _efficient_batch_floor(
+        proposal.base_weights, proposal.imgsz, request.constraints.max_batch
+    )
+    batch_guard_applied = proposal.batch < batch_floor
+    if batch_guard_applied:
+        proposal = proposal.model_copy(update={
+            "batch": batch_floor,
+            "rationale": (
+                f"{proposal.rationale}；冷启动 batch 下限 {batch_floor}，避免 batch=1 冗余迭代"
+            )[:240],
+        })
     dataset = dataset_version_store.get(proposal.dataset_id)
     if dataset is None or dataset.task != request.task:
         raise ValueError("selected dataset does not exist or has the wrong task")
@@ -1492,6 +1596,7 @@ def _validated_tool_plan(request: TrainingAgentRequest, args: dict[str, Any]) ->
             "validation": "passed",
             "protocol": "native_tool_calling",
             **validation_evidence,
+            **({"batch_floor_applied": batch_floor} if batch_guard_applied else {}),
         },
         safeguards=["仅允许已批准的 YOLO 权重", "已验证数据集与任务匹配", "已执行用户资源上限", "生产发布由独立门禁控制"],
     )
@@ -1532,6 +1637,7 @@ def _run_json_contract_training_tools(
     on_event: Callable[[str, dict[str, Any]], None] | None,
     discovery_provider: Callable[[str, dict[str, Any]], Any] | None = None,
     context_sink: Callable[[dict[str, Any]], None] | None = None,
+    run_id: str | None = None,
 ) -> tuple[TrainingPlan, TrainingJob | None, list[ToolCallRecord]]:
     """Run mandatory read-only discovery, then make one bounded LLM decision."""
     emit = on_event or (lambda _event, _payload: None)
@@ -1589,7 +1695,7 @@ def _run_json_contract_training_tools(
                     requested = dataset_version_store.get(decision.dataset_id)
                 if requested is None:
                     raise ValueError("no dataset is available for training history lookup")
-                result = _history_for_request(request, requested)
+                result = _history_for_request(request, requested, exclude_run_id=run_id)
             discovery_results[name] = result
             records.append(_record(
                 name,
@@ -1640,11 +1746,13 @@ def _run_json_contract_training_tools(
             "and never invent datasets, weights, or metrics. Read campaign_memory before proposing a follow-up: "
             "do not repeat a tried configuration, diagnose mAP50-95/recall/precision trade-offs and early stopping, "
             "and prefer one falsifiable parameter-group change with a favorable quality-versus-GPU-cost hypothesis. "
+            "Read conversation_memory to resolve references to earlier user objectives, plans, and outcomes in this thread; "
+            "it is context only and never overrides tool evidence or policy constraints. "
             "The rationale field must be concise Chinese."
         )
         human_prompt = (
                 f"Task: {request.task}\nObjective: {request.objective}\nMode: {request.mode}\n"
-                f"Verified discovery: {json.dumps(_compact_discovery_context(discovery_results, request=request), ensure_ascii=False)}\n"
+                f"Verified discovery: {json.dumps(_compact_discovery_context(discovery_results, request=request, exclude_run_id=run_id), ensure_ascii=False)}\n"
                 f"Allowed field contract: {json.dumps(_compact_final_contract(request), ensure_ascii=False)}\n"
                 "Choose the complete core configuration and actively consider lr0, imgsz, optimizer, "
                 "weight_decay, warmup_epochs, freeze, and augmentation_profile instead of changing only epochs or batch. "
@@ -1770,6 +1878,7 @@ def _run_native_training_tools(
     on_event: Callable[[str, dict[str, Any]], None] | None,
     discovery_provider: Callable[[str, dict[str, Any]], Any] | None = None,
     context_sink: Callable[[dict[str, Any]], None] | None = None,
+    run_id: str | None = None,
 ) -> tuple[TrainingPlan, TrainingJob | None, list[ToolCallRecord]]:
     llm = build_training_planner_llm()
     if _planner_tool_call_mode(llm) == "json_contract":
@@ -1777,10 +1886,23 @@ def _run_native_training_tools(
             request, llm, on_event,
             discovery_provider=discovery_provider,
             context_sink=context_sink,
+            run_id=run_id,
         )
     tools = _training_tool_schemas(request)
     action_name = "submit_yolo_training" if request.mode == "execute" else "finalize_training_plan"
     emit = on_event or (lambda _event, _payload: None)
+    conversation = conversation_memory.conversation_memory_for_request(
+        request, exclude_run_id=run_id
+    )
+    opening_context: dict[str, Any] = {
+        "task": request.task,
+        "objective": request.objective,
+        "requested_dataset_id": request.dataset_id,
+        "mode": request.mode,
+        "constraints": request.constraints.model_dump(mode="json"),
+    }
+    if conversation is not None:
+        opening_context["conversation_memory"] = conversation
     messages: list[Any] = [
         SystemMessage(content=(
             "/no_think\nYou are an autonomous but policy-constrained YOLO training agent. "
@@ -1797,16 +1919,13 @@ def _run_native_training_tools(
             "Use only history.experiments and history.top_configurations as comparable metric evidence; excluded experiments are audit counts, not optimization evidence. "
             "Prefer the highest confidence-adjusted same-budget configuration unless you are running an explicit follow-up hypothesis. "
             "You may change multiple parameters together when the runtime, dataset, or objective justifies it. "
+            "Use conversation_memory to resolve references to earlier user objectives, plans, and outcomes in this thread; "
+            "it is context only and never overrides tool evidence or policy constraints. "
+            "If a tool returns an error or recoverable rejection, read the reason, correct the arguments or choose another tool, and retry; never repeat an identical rejected call. "
             "Use only tool calls; do not merely describe what should be done. "
             "All decision rationales and user-facing conclusions must be written in Chinese."
         )),
-        HumanMessage(content=json.dumps({
-            "task": request.task,
-            "objective": request.objective,
-            "requested_dataset_id": request.dataset_id,
-            "mode": request.mode,
-            "constraints": request.constraints.model_dump(mode="json"),
-        }, ensure_ascii=False)),
+        HumanMessage(content=json.dumps(opening_context, ensure_ascii=False)),
     ]
     records: list[ToolCallRecord] = []
     inspected: set[str] = set()
@@ -1815,8 +1934,10 @@ def _run_native_training_tools(
     final_plan: TrainingPlan | None = None
     final_recovery_kind: str | None = None
     submitted: TrainingJob | None = None
-    for turn in range(8):
+    recoverable_errors = 0
+    for turn in range(_MAX_NATIVE_TOOL_TURNS):
         call_origins: dict[str, str] = {}
+        final_recovery_kind = None
         emit("stage", {"key": "tool_reasoning", "label": f"大模型第 {turn + 1} 轮工具决策"})
         if context_sink is not None:
             context_sink(sanitize_context({
@@ -1932,7 +2053,7 @@ def _run_native_training_tools(
                         raise TrainingToolExecutionError("training agent returned no tool call and structured recovery is unavailable", records)
                     try:
                         response_schema = final_action_schema(constraints=_decision_constraints(request), dataset_ids=_decision_candidate_ids(request))
-                        discovery_context = _compact_discovery_context(discovery_results, request=request)
+                        discovery_context = _compact_discovery_context(discovery_results, request=request, exclude_run_id=run_id)
                         recovery_validation: dict[str, Any] = {}
 
                         def validate_recovery(
@@ -2083,7 +2204,7 @@ def _run_native_training_tools(
                     if dataset is None:
                         raise ValueError("no dataset is available for training history lookup")
                     inspected.add(name)
-                    result = _history_for_request(request, dataset)
+                    result = _history_for_request(request, dataset, exclude_run_id=run_id)
                     history_source = str(experiment_store.root().resolve())
                     if history_source not in evidence_sources:
                         evidence_sources.append(history_source)
@@ -2108,6 +2229,16 @@ def _run_native_training_tools(
                         discovery_results.get("list_training_history"),
                     )
                     ranking["novelty_guard"] = novelty
+                    # Validate before emitting rank/decision records so a
+                    # recoverable rejection never leaves a duplicate audit trail
+                    # behind for the model's retry.
+                    dataset, candidate_plan = _validated_tool_plan(request, ranked_args)
+                    if name == "submit_yolo_training":
+                        validate_experiment_policy(request, dataset, candidate_plan.hyper_params)
+                    quality_profile = _selected_quality_profile(
+                        discovery_results.get("inspect_dataset_quality"),
+                        dataset.dataset_id,
+                    )
                     records.append(_record(
                         "rank_training_candidate",
                         {"proposal": args, "primary_metric": request.experiment_budget.primary_metric},
@@ -2123,11 +2254,6 @@ def _run_native_training_tools(
                         "outcome": "succeeded",
                         "result": ranking,
                     })
-                    dataset, candidate_plan = _validated_tool_plan(request, ranked_args)
-                    quality_profile = _selected_quality_profile(
-                        discovery_results.get("inspect_dataset_quality"),
-                        dataset.dataset_id,
-                    )
                     # The canonical final tool record must describe the
                     # configuration that will actually run after evidence
                     # reranking, while rank_training_candidate retains the raw
@@ -2145,7 +2271,6 @@ def _run_native_training_tools(
                     emit("decision", {"plan": candidate_plan.model_dump(mode="json")})
                     if name == "submit_yolo_training":
                         emit("stage", {"key": "submit", "label": "训练方案已通过策略门禁，正在提交训练"})
-                        validate_experiment_policy(request, dataset, candidate_plan.hyper_params)
                         result = {"accepted": True, "status": "policy_validated", "submission": "deferred_until_experiment_is_persisted"}
                     else:
                         result = {"accepted": True, "plan": candidate_plan.model_dump(mode="json")}
@@ -2185,6 +2310,12 @@ def _run_native_training_tools(
                     emit("reasoning", {"node": "decision", "summary": candidate_plan.planner_rationale, "sources": evidence_sources.copy(), "observations": [f"数据集={candidate_plan.dataset.dataset_id}", f"权重={candidate_plan.hyper_params.base_weights}", f"epochs={candidate_plan.hyper_params.epochs}", f"batch={candidate_plan.hyper_params.batch}"], "evidence": candidate_plan.model_dump(mode="json")})
             except Exception as exc:
                 error = {"error": f"{exc.__class__.__name__}: {exc}"}
+                execution_source = (
+                    "harness_cassette"
+                    if name in set(_REQUIRED_TRAINING_DISCOVERY) and discovery_provider is not None
+                    else "live" if name in set(_REQUIRED_TRAINING_DISCOVERY)
+                    else "internal"
+                )
                 records.append(ToolCallRecord(
                     tool=name,
                     arguments=args,
@@ -2192,21 +2323,58 @@ def _run_native_training_tools(
                     summary=error["error"],
                     result=error,
                     origin=call_origin,
-                    execution_source=(
-                        "harness_cassette"
-                        if name in set(_REQUIRED_TRAINING_DISCOVERY) and discovery_provider is not None
-                        else "live" if name in set(_REQUIRED_TRAINING_DISCOVERY)
-                        else "internal"
-                    ),
+                    execution_source=execution_source,
                     decision_turn=turn + 1,
                     call_id=call_id,
                     latency_ms=int((time.perf_counter() - tool_started) * 1000),
                 ))
                 emit("tool", {"name": name, "arguments": args, "outcome": "failed", "result": error, **error})
-                raise TrainingToolExecutionError(error["error"], records) from exc
+                hint = (
+                    _recoverable_tool_error(exc)
+                    if recoverable_errors < _MAX_RECOVERABLE_TOOL_ERRORS
+                    else None
+                )
+                if hint is None:
+                    raise TrainingToolExecutionError(error["error"], records) from exc
+                recoverable_errors += 1
+                recovery_result = {
+                    "tool": name,
+                    "error": error["error"],
+                    "hint": hint,
+                    "attempt": recoverable_errors,
+                    "budget": _MAX_RECOVERABLE_TOOL_ERRORS,
+                }
+                records.append(ToolCallRecord(
+                    tool="training_agent_tool_recovery",
+                    arguments={"turn": turn + 1, "failed_tool": name},
+                    outcome="skipped",
+                    summary=hint,
+                    result=recovery_result,
+                    origin="protocol_recovery",
+                    execution_source="internal",
+                    decision_turn=turn + 1,
+                    call_id=call_id,
+                ))
+                emit("tool", {
+                    "name": "training_agent_tool_recovery",
+                    "arguments": {"turn": turn + 1, "failed_tool": name},
+                    "outcome": "skipped",
+                    "result": recovery_result,
+                })
+                messages.append(ToolMessage(
+                    content=json.dumps({
+                        "error": error["error"],
+                        "recoverable": True,
+                        "hint": hint,
+                    }, ensure_ascii=False),
+                    tool_call_id=call_id,
+                ))
         if final_plan is not None:
             return final_plan, submitted, records
-    raise RuntimeError("training agent exceeded the maximum tool-calling turns")
+    raise TrainingToolExecutionError(
+        "training agent exceeded the maximum tool-calling turns",
+        records,
+    )
 
 
 # 【中文】只做决策、不落地的执行路径（干跑）。
@@ -2567,16 +2735,19 @@ def _review_training_result_safely(
     *,
     experiment: Any | None = None,
     force_fallback_reason: str | None = None,
+    trace_id: str | None = None,
 ) -> tuple[TrainingResultAnalysis, list[ToolCallRecord]]:
     """Keep a successful training/evaluation flow usable if reviewer protocol degrades."""
+    context = lf.trace_context(trace_id) if trace_id else nullcontext()
     try:
-        if force_fallback_reason:
-            raise RuntimeError(force_fallback_reason)
-        return (
-            _review_training_result_with_tools(job)
-            if experiment is None
-            else _review_training_result_with_tools(job, experiment)
-        )
+        with context:
+            if force_fallback_reason:
+                raise RuntimeError(force_fallback_reason)
+            return (
+                _review_training_result_with_tools(job)
+                if experiment is None
+                else _review_training_result_with_tools(job, experiment)
+            )
     except Exception as exc:
         review_error = f"result review degraded after error: {exc.__class__.__name__}: {exc}"
         analysis = analyze_training_job(job)
@@ -2665,7 +2836,142 @@ def _finalize_experiment_analysis(
 # 否则这次请求就彻底消失、无人知晓。
 # 另外 run_id 已存在且非 planning 时直接返回原对象——幂等，
 # 防止 Celery 重复投递导致重复训练（重跑一次要烧几小时 GPU）。
-def run_training_agent(
+def _execute_approved_plan(
+    run: TrainingAgentRun,
+    plan: TrainingPlan,
+    *,
+    submitter: Callable[[SubmitTrainingRequest], TrainingJob],
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> TrainingAgentRun:
+    """Execute phase: persist the experiment, export data, submit training and review."""
+    request = run.request
+    experiment = None
+    try:
+        run.phase = "execute"
+        dataset_for_experiment = dataset_version_store.get(plan.dataset.dataset_id)
+        if dataset_for_experiment is None:
+            raise ValueError(f"dataset not found: {plan.dataset.dataset_id}")
+        experiment = create_experiment(
+            run.run_id,
+            request,
+            dataset_for_experiment,
+            plan.hyper_params,
+            plan.planner_rationale or "在锁定的独立验证集上评估当前训练配置。",
+        )
+        run.experiment_id = experiment.experiment_id
+        dataset = dataset_version_store.get(plan.dataset.dataset_id)
+        if dataset is None:
+            raise ValueError(f"dataset not found: {plan.dataset.dataset_id}")
+        if dataset.source_type != "external_yolo" or not dataset.data_yaml_path:
+            exported = export_dataset(dataset.dataset_id)
+            run.tool_calls.append(_record("export_yolo_dataset", {"dataset_id": dataset.dataset_id}, f"exported train={exported.train_count}, val={exported.val_count}"))
+        initial_weights_path: str | None = None
+        parent_experiment_id: str | None = None
+        if request.baseline_experiment_id:
+            parent = experiment_store.get(request.baseline_experiment_id)
+            if parent is None or not parent.job_id:
+                raise ValueError(
+                    "champion experiment is unavailable for next-round initialization: "
+                    f"{request.baseline_experiment_id}"
+                )
+            parent_job = training_job_store.get(parent.job_id)
+            if (
+                parent_job is None
+                or parent_job.status != "succeeded"
+                or not parent_job.weights_path
+                or not Path(parent_job.weights_path).is_file()
+            ):
+                raise ValueError(
+                    "champion best.pt artifact is unavailable for next-round initialization: "
+                    f"{request.baseline_experiment_id}"
+                )
+            initial_weights_path = parent_job.weights_path
+            parent_experiment_id = parent.experiment_id
+            run.tool_calls.append(_record(
+                "select_champion_checkpoint",
+                {
+                    "parent_experiment_id": parent.experiment_id,
+                    "parent_job_id": parent_job.job_id,
+                },
+                "已选择当前冠军 best.pt 作为新一轮初始化权重",
+                result={
+                    "weights_path": initial_weights_path,
+                    "baseline_metrics": parent.metrics,
+                    "initialization_mode": "champion_warm_start",
+                },
+            ))
+        job = submitter(SubmitTrainingRequest(
+            dataset_id=dataset.dataset_id,
+            task=request.task,
+            model_name=plan.model_name,
+            hyper_params=plan.hyper_params,
+            initial_weights_path=initial_weights_path,
+            parent_experiment_id=parent_experiment_id,
+            notes=f"training_agent_run={run.run_id}; objective={request.objective}",
+        ))
+        if not any(call.tool == "submit_yolo_training" for call in run.tool_calls):
+            run.tool_calls.append(_record("submit_yolo_training", {"dataset_id": dataset.dataset_id}, f"submitted job {job.job_id}"))
+        run.job_id = job.job_id
+        experiment.job_id = job.job_id
+        experiment.evidence = {
+            **experiment.evidence,
+            "initialization_mode": (
+                "champion_warm_start" if job.initial_weights_path
+                else "registered_base_weights"
+            ),
+            "parent_experiment_id": job.parent_experiment_id,
+            "initial_weights_path": job.initial_weights_path,
+            "approval_id": run.approval.approval_id if run.approval else None,
+        }
+        experiment.status = "running" if job.status in {"pending", "running"} else ("succeeded" if job.status == "succeeded" else "failed")
+        experiment_store.upsert(experiment)
+        run.status = "submitted"
+        if job.status in {"succeeded", "failed", "cancelled"}:
+            if job.status in {"failed", "cancelled"}:
+                run.analysis = analyze_training_job(job)
+            elif request.use_llm_planner:
+                run.analysis, review_calls = _review_training_result_safely(
+                    job, trace_id=lf.trace_id_for(run.run_id)
+                )
+                run.tool_calls.extend(review_calls)
+            else:
+                run.analysis = analyze_training_job(job)
+            if job.status == "succeeded":
+                experiment.status = "evaluating"
+                experiment.evidence = {
+                    **experiment.evidence,
+                    "holdout_evaluation_status": "pending",
+                    "training_metrics": run.analysis.normalized_metrics,
+                }
+                experiment.updated_at = now_iso()
+                experiment_store.upsert(experiment)
+                run.status = "submitted"
+            else:
+                complete_experiment(experiment, job, run.analysis.normalized_metrics)
+                run.status = "completed" if job.status == "succeeded" else "failed"
+                run.error = (
+                    None
+                    if job.status == "succeeded"
+                    else (job.error_message or job.error or "training failed")
+                )
+        run.updated_at = now_iso()
+    except Exception as exc:
+        if experiment is not None and experiment.job_id is None and experiment.status == "planned":
+            experiment.status = "rejected"
+            experiment.decision = "stop"
+            experiment.stop_reason = f"submission did not start: {exc.__class__.__name__}: {exc}"
+            experiment.updated_at = now_iso()
+            experiment_store.upsert(experiment)
+        run.status = "failed"
+        run.error = f"{exc.__class__.__name__}: {exc}"
+        run.tool_calls.append(ToolCallRecord(tool="training_agent", outcome="failed", summary=run.error))
+        run.updated_at = now_iso()
+    training_agent_run_store.upsert(run)
+    conversation_memory.record_run_memory(run)
+    return run
+
+
+def _run_training_agent_impl(
     request: TrainingAgentRequest,
     *,
     submitter: Callable[[SubmitTrainingRequest], TrainingJob] = submit_job,
@@ -2682,6 +2988,7 @@ def run_training_agent(
         run_id=run_id or f"train_agent_{uuid.uuid4().hex[:12]}",
         status="planning",
         request=request,
+        phase="plan",
         planning_task_id=existing.planning_task_id if existing else None,
         created_at=existing.created_at if existing else now_iso(),
         runtime_version=current_agent_version(),
@@ -2691,9 +2998,8 @@ def run_training_agent(
     # exits during planning, operators retain an auditable incomplete run
     # instead of losing the request entirely.
     training_agent_run_store.upsert(run)
-    experiment = None
+    conversation_memory.record_run_memory(run)
     try:
-        submitted_job: TrainingJob | None = None
         if request.use_llm_planner:
             try:
                 def capture_context(snapshot: dict[str, Any]) -> None:
@@ -2701,11 +3007,12 @@ def run_training_agent(
                     run.updated_at = now_iso()
                     training_agent_run_store.upsert(run)
 
-                plan, submitted_job, calls = _run_native_training_tools(
+                plan, _submitted_job, calls = _run_native_training_tools(
                     request,
                     submitter,
                     on_event,
                     context_sink=capture_context,
+                    run_id=run.run_id,
                 )
             except TrainingToolExecutionError as exc:
                 run.tool_calls.extend(exc.records)
@@ -2713,8 +3020,6 @@ def run_training_agent(
         else:
             plan, calls = build_training_plan(request, on_event=on_event)
         run.plan = plan
-        if request.mode == "plan":
-            run.status = "planned"
         if on_event is not None and not any(
             call.tool in {"finalize_training_plan", "submit_yolo_training"}
             and call.outcome == "succeeded"
@@ -2722,121 +3027,300 @@ def run_training_agent(
         ):
             on_event("decision", {"plan": plan.model_dump(mode="json")})
         run.tool_calls.extend(calls)
-        if request.mode == "execute":
-            dataset_for_experiment = dataset_version_store.get(plan.dataset.dataset_id)
-            if dataset_for_experiment is None:
-                raise ValueError(f"dataset not found: {plan.dataset.dataset_id}")
-            experiment = create_experiment(
-                run.run_id,
-                request,
-                dataset_for_experiment,
-                plan.hyper_params,
-                plan.planner_rationale or "在锁定的独立验证集上评估当前训练配置。",
-            )
-            run.experiment_id = experiment.experiment_id
-            job = submitted_job
-            if job is None:
-                dataset = dataset_version_store.get(plan.dataset.dataset_id)
-                if dataset is None:
-                    raise ValueError(f"dataset not found: {plan.dataset.dataset_id}")
-                if dataset.source_type != "external_yolo" or not dataset.data_yaml_path:
-                    exported = export_dataset(dataset.dataset_id)
-                    run.tool_calls.append(_record("export_yolo_dataset", {"dataset_id": dataset.dataset_id}, f"exported train={exported.train_count}, val={exported.val_count}"))
-                initial_weights_path: str | None = None
-                parent_experiment_id: str | None = None
-                if request.baseline_experiment_id:
-                    parent = experiment_store.get(request.baseline_experiment_id)
-                    if parent is None or not parent.job_id:
-                        raise ValueError(
-                            "champion experiment is unavailable for next-round initialization: "
-                            f"{request.baseline_experiment_id}"
-                        )
-                    parent_job = training_job_store.get(parent.job_id)
-                    if (
-                        parent_job is None
-                        or parent_job.status != "succeeded"
-                        or not parent_job.weights_path
-                        or not Path(parent_job.weights_path).is_file()
-                    ):
-                        raise ValueError(
-                            "champion best.pt artifact is unavailable for next-round initialization: "
-                            f"{request.baseline_experiment_id}"
-                        )
-                    initial_weights_path = parent_job.weights_path
-                    parent_experiment_id = parent.experiment_id
-                    run.tool_calls.append(_record(
-                        "select_champion_checkpoint",
-                        {
-                            "parent_experiment_id": parent.experiment_id,
-                            "parent_job_id": parent_job.job_id,
-                        },
-                        "已选择当前冠军 best.pt 作为新一轮初始化权重",
-                        result={
-                            "weights_path": initial_weights_path,
-                            "baseline_metrics": parent.metrics,
-                            "initialization_mode": "champion_warm_start",
-                        },
-                    ))
-                job = submitter(SubmitTrainingRequest(
-                    dataset_id=dataset.dataset_id,
-                    task=request.task,
-                    model_name=plan.model_name,
-                    hyper_params=plan.hyper_params,
-                    initial_weights_path=initial_weights_path,
-                    parent_experiment_id=parent_experiment_id,
-                    notes=f"training_agent_run={run.run_id}; objective={request.objective}",
-                ))
-                if not any(call.tool == "submit_yolo_training" for call in run.tool_calls):
-                    run.tool_calls.append(_record("submit_yolo_training", {"dataset_id": dataset.dataset_id}, f"submitted job {job.job_id}"))
-            run.job_id = job.job_id
-            experiment.job_id = job.job_id
-            experiment.evidence = {
-                **experiment.evidence,
-                "initialization_mode": (
-                    "champion_warm_start" if job.initial_weights_path
-                    else "registered_base_weights"
-                ),
-                "parent_experiment_id": job.parent_experiment_id,
-                "initial_weights_path": job.initial_weights_path,
-            }
-            experiment.status = "running" if job.status in {"pending", "running"} else ("succeeded" if job.status == "succeeded" else "failed")
-            experiment_store.upsert(experiment)
-            run.status = "submitted"
-            if job.status in {"succeeded", "failed", "cancelled"}:
-                if job.status in {"failed", "cancelled"}:
-                    run.analysis = analyze_training_job(job)
-                elif request.use_llm_planner:
-                    run.analysis, review_calls = _review_training_result_safely(job)
-                    run.tool_calls.extend(review_calls)
-                else:
-                    run.analysis = analyze_training_job(job)
-                if job.status == "succeeded":
-                    experiment.status = "evaluating"
-                    experiment.evidence = {
-                        **experiment.evidence,
-                        "holdout_evaluation_status": "pending",
-                        "training_metrics": run.analysis.normalized_metrics,
-                    }
-                    experiment.updated_at = now_iso()
-                    experiment_store.upsert(experiment)
-                    run.status = "submitted"
-                else:
-                    complete_experiment(experiment, job, run.analysis.normalized_metrics)
-                    run.status = "completed" if job.status == "succeeded" else "failed"
         run.updated_at = now_iso()
     except Exception as exc:
-        if experiment is not None and experiment.job_id is None and experiment.status == "planned":
-            experiment.status = "rejected"
-            experiment.decision = "stop"
-            experiment.stop_reason = f"submission did not start: {exc.__class__.__name__}: {exc}"
-            experiment.updated_at = now_iso()
-            experiment_store.upsert(experiment)
         run.status = "failed"
         run.error = f"{exc.__class__.__name__}: {exc}"
         run.tool_calls.append(ToolCallRecord(tool="training_agent", outcome="failed", summary=run.error))
         run.updated_at = now_iso()
+        training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
+        return run
+
+    if request.mode == "plan":
+        run.phase = "plan"
+        run.status = "planned"
+        training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
+        return run
+
+    if request.approval_policy == "auto":
+        decided_at = now_iso()
+        run.phase = "execute"
+        run.approval = TrainingAgentApproval(
+            stage="execute",
+            status="approved",
+            requested_at=decided_at,
+            decided_at=decided_at,
+            decided_by="policy:auto",
+            note="自动审批策略：自动进入 execute 阶段",
+        )
+        run.status = "executing"
+        run.updated_at = decided_at
+        training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
+        if on_event is not None:
+            on_event("approval", {
+                "run_id": run.run_id,
+                "stage": "execute",
+                "decision": "approve",
+                "decided_by": "policy:auto",
+                "approval": run.approval.model_dump(mode="json"),
+            })
+        return _execute_approved_plan(run, plan, submitter=submitter, on_event=on_event)
+
+    # Manual approval gate: the plan stage is read-only and finishes here.
+    # The execute phase (experiment persistence, dataset export, training
+    # submission) starts only after `decide_training_agent_approval`.
+    decided_at = now_iso()
+    run.phase = "plan"
+    run.status = "awaiting_approval"
+    run.approval = TrainingAgentApproval(
+        stage="execute",
+        status="pending",
+        requested_at=decided_at,
+    )
+    run.updated_at = decided_at
     training_agent_run_store.upsert(run)
+    conversation_memory.record_run_memory(run)
+    if on_event is not None:
+        on_event("approval_required", {
+            "run_id": run.run_id,
+            "stage": "execute",
+            "plan": plan.model_dump(mode="json"),
+            "approval": run.approval.model_dump(mode="json"),
+            "message": "方案已生成，等待人工审批后进入 execute 阶段",
+        })
     return run
+
+
+def _publish_run_event(run_id: str, event: str, data: dict[str, Any]) -> None:
+    try:
+        from backend.app.services.agents.event_stream import AgentEventBroker
+
+        AgentEventBroker().publish(run_id, event, data)
+    except Exception:
+        return
+
+
+def _enqueue_training_execution(run_id: str) -> str:
+    from backend.app.core.config import settings
+    from backend.app.services.distributed import (
+        distributed_execution_enabled,
+        enqueue_distributed_task,
+        stable_task_id,
+    )
+    from backend.app.tasks.training_tasks import resume_training_agent_task
+
+    task_id = stable_task_id("execute", run_id)
+    if distributed_execution_enabled():
+        enqueue_distributed_task(
+            aggregate_type="training_agent_run",
+            aggregate_id=run_id,
+            operation="execute",
+            task_name="gdsagent.resume_training_agent_task",
+            queue=settings.agent_control_task_queue,
+            args=[run_id],
+            task_id=task_id,
+        )
+    else:
+        resume_training_agent_task.apply_async(args=[run_id], task_id=task_id)
+    return task_id
+
+
+def decide_training_agent_approval(
+    run_id: str,
+    *,
+    decision: str,
+    note: str = "",
+    decided_by: str | None = None,
+) -> TrainingAgentRun:
+    """Record the human decision at the plan→execute boundary and enqueue execute phase."""
+    if decision not in {"approve", "reject"}:
+        raise ValueError(f"unsupported approval decision: {decision}")
+    run = training_agent_run_store.get(run_id)
+    if run is None:
+        raise ValueError(f"training agent run not found: {run_id}")
+    decided_at = now_iso()
+    approval = run.approval
+    if run.status == "awaiting_approval" and approval is not None and approval.status == "pending":
+        pass
+    elif run.status == "planned" and approval is None and run.plan is not None:
+        # A plan-stage run can be promoted into the execute phase later; this
+        # keeps plan and execute as two explicitly separated phases.
+        approval = TrainingAgentApproval(
+            stage="execute",
+            status="pending",
+            requested_at=decided_at,
+        )
+        run.approval = approval
+    elif (
+        decision == "approve"
+        and approval is not None
+        and approval.status == "approved"
+        and run.status in {"executing", "submitted", "completed"}
+    ):
+        return run
+    elif (
+        decision == "reject"
+        and approval is not None
+        and approval.status == "rejected"
+        and run.status == "rejected"
+    ):
+        return run
+    else:
+        raise ValueError(
+            f"run is not awaiting approval: status={run.status}, "
+            f"approval={approval.status if approval else 'missing'}"
+        )
+    actor = (decided_by or "").strip() or "operator"
+    approval.decided_at = decided_at
+    approval.decided_by = actor
+    approval.note = note.strip()
+    if decision == "reject":
+        approval.status = "rejected"
+        run.phase = "plan"
+        run.status = "rejected"
+        run.error = None
+        run.updated_at = decided_at
+        run.tool_calls.append(_record(
+            "training_agent_approval",
+            {"stage": "execute", "decision": "reject", "note": approval.note, "decided_by": actor},
+            "人工审批拒绝进入 execute 阶段",
+            result={"decision": "reject", "approval": approval.model_dump(mode="json")},
+        ))
+        training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
+        _publish_run_event(run_id, "approval", {
+            "run_id": run_id,
+            "stage": "execute",
+            "decision": "reject",
+            "decided_by": actor,
+            "approval": approval.model_dump(mode="json"),
+        })
+        return run
+
+    approval.status = "approved"
+    run.phase = "execute"
+    run.status = "executing"
+    run.error = None
+    run.updated_at = decided_at
+    approval_record = _record(
+        "training_agent_approval",
+        {"stage": "execute", "decision": "approve", "note": approval.note, "decided_by": actor},
+        "人工审批通过，进入 execute 阶段",
+        result={"decision": "approve", "approval": approval.model_dump(mode="json")},
+    )
+    run.tool_calls.append(approval_record)
+    training_agent_run_store.upsert(run)
+    conversation_memory.record_run_memory(run)
+    _publish_run_event(run_id, "approval", {
+        "run_id": run_id,
+        "stage": "execute",
+        "decision": "approve",
+        "decided_by": actor,
+        "approval": approval.model_dump(mode="json"),
+    })
+    try:
+        _enqueue_training_execution(run_id)
+    except Exception as exc:
+        # Keep the gate retryable if the control queue is unavailable.
+        approval.status = "pending"
+        approval.decided_at = None
+        approval.decided_by = None
+        approval.note = ""
+        run.phase = "plan"
+        run.status = "awaiting_approval"
+        run.updated_at = now_iso()
+        approval_record.outcome = "failed"
+        approval_record.summary = f"failed to enqueue execute phase: {exc.__class__.__name__}: {exc}"
+        approval_record.result = {"error": str(exc)}
+        training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
+        raise RuntimeError(
+            f"failed to enqueue approved execute phase: {exc.__class__.__name__}: {exc}"
+        ) from exc
+    return run
+
+
+def resume_training_agent_execution(
+    run_id: str,
+    *,
+    submitter: Callable[[SubmitTrainingRequest], TrainingJob] = submit_job,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> TrainingAgentRun:
+    """Execute phase for an approved, frozen plan; idempotent across redelivery."""
+    lock_path = experiment_store.root() / f".training-agent-execute-{run_id}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(lock_path), timeout=120):
+        run = training_agent_run_store.get(run_id)
+        if run is None:
+            raise ValueError(f"training agent run not found: {run_id}")
+        if run.job_id or run.status in {"submitted", "completed", "failed", "rejected"}:
+            return run
+        if run.approval is None or run.approval.status != "approved":
+            raise ValueError("execute phase requires an approved plan")
+        if run.phase != "execute":
+            raise ValueError("run is not in execute phase")
+        if run.plan is None:
+            raise ValueError("approved run has no persisted training plan")
+        if run.status not in {"executing", "awaiting_approval", "planned"}:
+            raise ValueError(f"run cannot enter execute phase from status={run.status}")
+        run.status = "executing"
+        run.error = None
+        run.updated_at = now_iso()
+        training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
+        if on_event is not None:
+            on_event("stage", {"key": "execute", "label": "审批已通过，进入 execute 阶段"})
+        return _execute_approved_plan(run, run.plan, submitter=submitter, on_event=on_event)
+
+
+def run_training_agent(
+    request: TrainingAgentRequest,
+    *,
+    submitter: Callable[[SubmitTrainingRequest], TrainingJob] = submit_job,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    run_id: str | None = None,
+) -> TrainingAgentRun:
+    """Run the agent and report its trace plus objective evaluation scores."""
+    resolved_run_id = run_id or f"train_agent_{uuid.uuid4().hex[:12]}"
+    # Inside a Langfuse experiment, inherit the active trace; otherwise use a
+    # deterministic id so retries and the evaluation script converge on one trace.
+    active_trace_id = lf.current_trace_id()
+    trace_id = active_trace_id or lf.trace_id_for(resolved_run_id)
+    with lf.observation(
+        "training_agent_run",
+        as_type="agent",
+        trace_id=None if active_trace_id else trace_id,
+        input={"run_id": resolved_run_id, "request": request.model_dump(mode="json")},
+        metadata={
+            "run_id": resolved_run_id,
+            "thread_id": conversation_memory.resolve_thread_id(request),
+            "mode": request.mode,
+            "planner_strategy": request.planner_strategy,
+            "evaluation_protocol": request.evaluation_protocol,
+        },
+        version=current_agent_version().context_builder_version,
+    ) as span:
+        run = _run_training_agent_impl(
+            request, submitter=submitter, on_event=on_event, run_id=resolved_run_id
+        )
+        if span is not None:
+            span.update(output={
+                "status": run.status,
+                "experiment_id": run.experiment_id,
+                "job_id": run.job_id,
+                "tool_calls": len(run.tool_calls),
+                "error": run.error,
+            })
+            lf.score(trace_id=trace_id, name="agent_run_succeeded", value=run.status != "failed")
+            lf.score(
+                trace_id=trace_id,
+                name="tool_call_failures",
+                value=float(sum(1 for call in run.tool_calls if call.outcome == "failed")),
+            )
+        return run
 
 
 def _holdout_metric_dict(result: Any) -> dict[str, float]:
@@ -2953,6 +3437,7 @@ def advance_training_campaign(
                 metric_source="training_validation",
             )
             training_agent_run_store.upsert(run)
+            conversation_memory.record_run_memory(run)
             return run
 
         already_evaluated = experiment.evidence.get("holdout_evaluation_status") == "succeeded"
@@ -3038,6 +3523,7 @@ def advance_training_campaign(
                 ))
                 run.updated_at = now_iso()
                 training_agent_run_store.upsert(run)
+                conversation_memory.record_run_memory(run)
                 return run
 
         has_final_review = any(
@@ -3046,7 +3532,9 @@ def advance_training_campaign(
         )
         if not has_final_review:
             if run.request.use_llm_planner:
-                run.analysis, review_calls = _review_training_result_safely(job, experiment=experiment)
+                run.analysis, review_calls = _review_training_result_safely(
+                    job, experiment=experiment, trace_id=lf.trace_id_for(run.run_id)
+                )
                 run.tool_calls.extend(review_calls)
             else:
                 run.analysis = analyze_training_job(job)
@@ -3081,6 +3569,7 @@ def advance_training_campaign(
                 result={"metrics": experiment.metrics, "decision": experiment.decision},
             ))
         training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
 
         if experiment.evidence.get("next_run_id") or experiment.evidence.get("campaign_stop_reason"):
             return run
@@ -3210,6 +3699,7 @@ def advance_training_campaign(
                 result={"run_id": next_run.run_id, "experiment_id": next_run.experiment_id},
             ))
         training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
         experiment.updated_at = now_iso()
         experiment_store.upsert(experiment)
         return run
@@ -3270,6 +3760,7 @@ def retry_training_evaluation(run_id: str) -> TrainingAgentRun:
     ))
     experiment_store.upsert(experiment)
     training_agent_run_store.upsert(run)
+    conversation_memory.record_run_memory(run)
     try:
         from backend.app.tasks.training_tasks import advance_training_campaign_task
 
@@ -3293,6 +3784,7 @@ def retry_training_evaluation(run_id: str) -> TrainingAgentRun:
         run.error = message
         experiment_store.upsert(experiment)
         training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
         raise RuntimeError(message) from exc
     return run
 
@@ -3301,9 +3793,11 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
     run = training_agent_run_store.get(run_id)
     if run is None:
         raise ValueError(f"training agent run not found: {run_id}")
-    if run.status == "planning" and not run.job_id:
+    if run.status in {"planning", "executing"} and not run.job_id:
+        stale_status = run.status
         try:
-            created_at = datetime.fromisoformat(run.created_at)
+            reference = run.updated_at if stale_status == "executing" else run.created_at
+            created_at = datetime.fromisoformat(reference)
             if created_at.tzinfo is None:
                 created_at = created_at.replace(tzinfo=UTC)
             planning_age = (now_beijing() - created_at).total_seconds()
@@ -3311,7 +3805,11 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
             planning_age = 0
         if planning_age > 15 * 60:
             run.status = "failed"
-            run.error = "planning was interrupted before a training plan was persisted"
+            run.error = (
+                "planning was interrupted before a training plan was persisted"
+                if stale_status == "planning"
+                else "execute phase was interrupted before a training job was persisted"
+            )
             run.updated_at = now_iso()
             run.tool_calls.append(ToolCallRecord(
                 tool="training_agent",
@@ -3320,6 +3818,7 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                 result={"error": run.error, "reconciled": True},
             ))
             training_agent_run_store.upsert(run)
+            conversation_memory.record_run_memory(run)
         return run
     if not run.job_id:
         return run
@@ -3365,6 +3864,7 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                     run.analysis, review_calls = _review_training_result_safely(
                         job,
                         experiment=experiment,
+                        trace_id=lf.trace_id_for(run.run_id),
                         force_fallback_reason=(
                             "repairing persisted result-review protocol failure"
                             if legacy_review_failure
@@ -3412,7 +3912,9 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
             and run.request.use_llm_planner
             and previous_status != "succeeded"
         ):
-            run.analysis, review_calls = _review_training_result_safely(job)
+            run.analysis, review_calls = _review_training_result_safely(
+                job, trace_id=lf.trace_id_for(run.run_id)
+            )
             run.tool_calls.extend(review_calls)
             run.error = None
         elif not has_final_review:
@@ -3431,6 +3933,7 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                 run.error = str(experiment.evidence.get("holdout_evaluation_error") or experiment.stop_reason)
                 run.updated_at = now_iso()
                 training_agent_run_store.upsert(run)
+                conversation_memory.record_run_memory(run)
                 return run
             if evaluation_status != "succeeded":
                 if not experiment.evidence.get("campaign_advance_task_id"):
@@ -3461,8 +3964,10 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                         experiment_store.upsert(experiment)
                         run.updated_at = now_iso()
                         training_agent_run_store.upsert(run)
+                        conversation_memory.record_run_memory(run)
                         return run
                 run.status = "submitted"
+                run.error = None
                 run.analysis = analyze_training_job(job)
                 run.analysis.status = "evaluating"
                 run.analysis.headline = (
@@ -3472,18 +3977,27 @@ def refresh_training_agent_run(run_id: str) -> TrainingAgentRun:
                 )
                 run.updated_at = now_iso()
                 training_agent_run_store.upsert(run)
+                conversation_memory.record_run_memory(run)
                 return run
         if job.status == "succeeded":
             run.status = "completed"
             run.error = None
         elif job.status in {"failed", "cancelled"}:
             run.status = "failed"
+            # A job that failed while running never passed through the
+            # execute/campaign failure branches; surface its message on the
+            # run instead of showing a failed status without a reason.
+            run.error = job.error_message or job.error or run.error or "training job did not complete"
         else:
+            # A previously failed run whose training job was resumed is active
+            # again; the old failure message must not stay on the run header.
             run.status = "submitted"
+            run.error = None
         if run.analysis is None:
             run.analysis = analyze_training_job(job)
         if previous_status != run.analysis.status or previous_headline != run.analysis.headline:
             run.tool_calls.append(_record("analyze_training_result", {"job_id": job.job_id}, run.analysis.headline))
     run.updated_at = now_iso()
     training_agent_run_store.upsert(run)
+    conversation_memory.record_run_memory(run)
     return run

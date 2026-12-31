@@ -89,8 +89,14 @@ def inspect_dataset_quality(dataset: DatasetVersion) -> dict[str, Any]:
 
     configured_root = config.get("path")
     root = _resolve(yaml_path.parent, str(configured_root)) if configured_root else yaml_path.parent
+    train_images = _images_from_entry(root, config.get("train"))
+    val_images = _images_from_entry(root, config.get("val"))
+    if not dataset.split.train_sample_ids and not dataset.split.val_sample_ids:
+        # 外部 YOLO 数据集没有内部样本 ID；直接按 data.yaml 的真实图像数报告 split 规模。
+        profile["train_count"] = len(train_images)
+        profile["val_count"] = len(val_images)
     images = sorted(
-        set(_images_from_entry(root, config.get("train")) + _images_from_entry(root, config.get("val"))),
+        set(train_images + val_images),
         key=lambda item: str(item).lower(),
     )[:MAX_INSPECTED_IMAGES]
     profile["status"] = "inspected"

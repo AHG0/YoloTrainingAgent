@@ -8,8 +8,8 @@ This script uses isolated temp stores and does not modify data/agent_shared.
 """
 from __future__ import annotations
 
-import tempfile
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image

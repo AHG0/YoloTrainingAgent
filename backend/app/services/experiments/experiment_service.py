@@ -423,8 +423,8 @@ def _consumes_experiment_budget(item: ExperimentRecord) -> bool:
 #   2) Holdout 的 task 必须与请求一致
 #   3) Holdout 必须已锁定（is_holdout_locked），否则数据集随时可变，
 #      两次评估的分数根本不可比
-#   4) separated 模式下对"训练集/开发集 vs 发布集"做内容哈希级泄漏检查，
-#      blocking 即拒绝
+#   4) separated 模式下对"训练集 vs 发布集、训练集 vs 开发集、开发集 vs 发布集"
+#      做内容哈希级泄漏检查，blocking 即拒绝
 #   5) 预算校验（由调用方配合 _EXPERIMENT_RESERVATION_LOCK 保证原子）
 # 为什么"锁定"这么重要：未锁定的验证集一旦被后续标注更新，
 # 历史实验的分数就全部失去可比性，整个实验记忆变成垃圾数据。
@@ -450,13 +450,11 @@ def validate_experiment_policy(
         if not (separated and holdout.dataset_id == dataset.dataset_id):
             raise ValueError("execute mode requires an immutable evaluation dataset")
     if separated:
-        leakage_reports = [check_dataset_leakage(dataset, release_holdout, content_hash=True)]
-        if holdout.dataset_id != dataset.dataset_id:
-            leakage_reports.append(check_dataset_leakage(holdout, release_holdout, content_hash=True))
+        leakage_reports = _separated_leakage_reports(dataset, holdout, release_holdout)
         blocked = next((report for report in leakage_reports if report.blocking), None)
         if blocked:
             raise ValueError(
-                "release holdout leakage check did not pass: "
+                "separated evaluation leakage check did not pass: "
                 f"report={blocked.report_id}, status={blocked.status}, "
                 f"id_overlap={len(blocked.overlapping_sample_ids)}, "
                 f"content_overlap={len(blocked.overlapping_content_hashes)}"
@@ -528,6 +526,19 @@ def validate_experiment_policy(
     changed = changed_hyperparameter_fields(baseline.hyper_params, candidate) if baseline else []
     next_round_index = max((item.round_index for item in campaign_history), default=0) + 1
     return holdout, baseline, changed, next_round_index
+
+
+def _separated_leakage_reports(
+    dataset: DatasetVersion,
+    holdout: DatasetVersion,
+    release_holdout: DatasetVersion,
+) -> list:
+    """separated_v2 的三对互斥检查，准入校验与实验落库共用同一份结果。"""
+    reports = [check_dataset_leakage(dataset, release_holdout, content_hash=True)]
+    if holdout.dataset_id != dataset.dataset_id:
+        reports.append(check_dataset_leakage(dataset, holdout, content_hash=True))
+        reports.append(check_dataset_leakage(holdout, release_holdout, content_hash=True))
+    return reports
 
 
 def _uses_separated_evaluation(request: TrainingAgentRequest) -> bool:
@@ -669,9 +680,7 @@ def create_experiment(
         holdout, baseline, changed, round_index = validate_experiment_policy(request, dataset, hyper_params)
         separated = _uses_separated_evaluation(request)
         release_holdout = resolve_release_holdout(request, dataset) if separated else holdout
-        leakage_reports = [check_dataset_leakage(dataset, release_holdout, content_hash=True)] if separated else []
-        if separated and holdout.dataset_id != dataset.dataset_id:
-            leakage_reports.append(check_dataset_leakage(holdout, release_holdout, content_hash=True))
+        leakage_reports = _separated_leakage_reports(dataset, holdout, release_holdout) if separated else []
         record = ExperimentRecord(
             experiment_id=f"exp_{uuid.uuid4().hex[:12]}",
             run_id=run_id,
@@ -701,8 +710,7 @@ def create_experiment(
                 "development_dataset_id": holdout.dataset_id if separated else None,
                 "release_holdout_dataset_id": release_holdout.dataset_id if separated else None,
                 "release_holdout_blind": release_holdout.blind if separated else False,
-                **({"leakage_report": leakage_reports[0].model_dump(mode="json")} if leakage_reports else {}),
-                **({"leakage_reports": [item.model_dump(mode="json") for item in leakage_reports]} if leakage_reports else {}),
+                "leakage_reports": [item.model_dump(mode="json") for item in leakage_reports],
             },
         )
         saved = experiment_store.upsert(record)

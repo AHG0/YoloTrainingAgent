@@ -87,6 +87,18 @@ function formatApiDetail(detail: unknown, fallback: string): string {
   return fallback;
 }
 
+export function formatApiErrorText(status: number, text: string): string {
+  const trimmed = text.trim();
+  const fallback = HTTP_STATUS_MESSAGES[status] ?? (trimmed || "请求失败");
+  if (!trimmed) return fallback;
+  try {
+    const payload = JSON.parse(trimmed);
+    return formatApiDetail(detailFromPayload(payload), fallback);
+  } catch {
+    return trimmed;
+  }
+}
+
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { json, body, ...config } = options;
   const data = Object.prototype.hasOwnProperty.call(options, "json") ? json : body;

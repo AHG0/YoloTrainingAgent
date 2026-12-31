@@ -16,7 +16,6 @@ from urllib.parse import unquote
 
 import yaml
 
-
 SOURCE = Path("D:/Projects/datasets").resolve()
 OUTPUT = (SOURCE / "curated_detection").resolve()
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -111,7 +110,7 @@ def emit_dataset(
     rows: list[dict[str, str]] = []
     warnings: list[str] = []
     counts = {split: {"images": 0, "boxes": 0, "negative_images": 0} for split in SPLITS}
-    class_counts = {index: 0 for index in range(len(class_names))}
+    class_counts = dict.fromkeys(range(len(class_names)), 0)
     seen_hashes: set[str] = set()
 
     for index, sample in enumerate(samples):
@@ -153,7 +152,7 @@ def emit_dataset(
         "train": "images/train",
         "val": "images/val",
         "test": "images/test",
-        "names": {index: value for index, value in enumerate(class_names)},
+        "names": dict(enumerate(class_names)),
     }
     (target / "data.yaml").write_text(yaml.safe_dump(data_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8")
     with (target / "manifest.csv").open("w", newline="", encoding="utf-8-sig") as stream:

@@ -11,9 +11,17 @@ from backend.app.core.config import settings
 from backend.app.core.time import now_iso
 from backend.app.models.benchmark import BenchmarkRequest, BenchmarkRun
 from backend.app.models.experiment import CampaignState, ExperimentRecord
-from backend.app.models.training_agent import TrainingAgentRequest, TrainingAgentRun
+from backend.app.models.training_agent import (
+    TrainingAgentApprovalDecision,
+    TrainingAgentRequest,
+    TrainingAgentRun,
+    TrainingAgentThread,
+    TrainingAgentThreadDetail,
+)
+from backend.app.services.agents import conversation_memory
 from backend.app.services.agents.event_stream import AgentEventBroker
 from backend.app.services.agents.training_agent import (
+    decide_training_agent_approval,
     refresh_training_agent_run,
     retry_training_evaluation,
 )
@@ -216,6 +224,9 @@ def _enqueue_training_agent_run(payload: TrainingAgentRequest) -> TrainingAgentR
 
     run_id = f"train_agent_{uuid.uuid4().hex[:12]}"
     task_id = stable_task_id("plan", run_id)
+    resolved_thread_id = payload.thread_id or payload.campaign_id
+    if payload.thread_id != resolved_thread_id:
+        payload = payload.model_copy(update={"thread_id": resolved_thread_id})
     run = TrainingAgentRun(
         run_id=run_id,
         status="planning",
@@ -223,6 +234,7 @@ def _enqueue_training_agent_run(payload: TrainingAgentRequest) -> TrainingAgentR
         planning_task_id=task_id,
     )
     training_agent_run_store.upsert(run)
+    conversation_memory.record_run_memory(run)
     try:
         if distributed_execution_enabled():
             enqueue_distributed_task(
@@ -244,6 +256,7 @@ def _enqueue_training_agent_run(payload: TrainingAgentRequest) -> TrainingAgentR
         run.error = f"failed to enqueue persistent Agent planning: {exc.__class__.__name__}: {exc}"
         run.updated_at = now_iso()
         training_agent_run_store.upsert(run)
+        conversation_memory.record_run_memory(run)
         raise RuntimeError(run.error) from exc
     return run
 
@@ -255,6 +268,27 @@ def create_training_agent_run(payload: TrainingAgentRequest) -> TrainingAgentRun
     # clients even though the streaming endpoint was persistent.
     try:
         return _enqueue_training_agent_run(payload)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/runs/{run_id}/approval", response_model=TrainingAgentRun)
+def decide_training_agent_run_approval(
+    run_id: str,
+    payload: TrainingAgentApprovalDecision,
+) -> TrainingAgentRun:
+    """Human decision at the plan→execute gate for a staged agent run."""
+    if training_agent_run_store.get(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"training agent run not found: {run_id}")
+    try:
+        return decide_training_agent_approval(
+            run_id,
+            decision=payload.decision,
+            note=payload.note,
+            decided_by=payload.decided_by,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -300,9 +334,24 @@ def reconnect_training_agent_events(
 def list_training_agent_runs(limit: int = Query(20, ge=1, le=200)) -> list[TrainingAgentRun]:
     items = training_agent_run_store.latest(limit=limit)
     return [
-        refresh_training_agent_run(item.run_id) if item.status == "planning" else item
+        refresh_training_agent_run(item.run_id)
+        if item.status in {"planning", "executing"}
+        else item
         for item in items
     ]
+
+
+@router.get("/threads", response_model=list[TrainingAgentThread])
+def list_training_agent_threads(limit: int = Query(50, ge=1, le=200)) -> list[TrainingAgentThread]:
+    return conversation_memory.list_threads(limit)
+
+
+@router.get("/threads/{thread_id}", response_model=TrainingAgentThreadDetail)
+def get_training_agent_thread(thread_id: str) -> TrainingAgentThreadDetail:
+    detail = conversation_memory.get_thread_detail(thread_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"training agent thread not found: {thread_id}")
+    return detail
 
 
 @router.get("/experiments", response_model=list[ExperimentRecord])

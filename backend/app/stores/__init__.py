@@ -25,15 +25,14 @@ from .model_version_store import (  # noqa: F401
     model_version_store,
 )
 from .review_store import ReviewStore, review_store  # noqa: F401
-from .trace_store import (  # noqa: F401
-    AgentRunStore,
-    ArtifactStore,
-    ToolInvocationStore,
-    agent_run_store,
-    artifact_store,
-    tool_invocation_store,
+from .training_agent_store import (  # noqa: F401
+    TrainingAgentMessageStore,
+    TrainingAgentRunStore,
+    TrainingAgentThreadStore,
+    training_agent_message_store,
+    training_agent_run_store,
+    training_agent_thread_store,
 )
-from .training_agent_store import TrainingAgentRunStore, training_agent_run_store  # noqa: F401
 from .training_job_store import TrainingJobStore, training_job_store  # noqa: F401
 
 _auto_create_schema = settings.database_auto_create_schema

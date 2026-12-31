@@ -47,10 +47,6 @@ _POLICY = _REGISTRY.policy(
     "model_eval",
     {
         "cluster_dimensions": ["alarm_type", "error_type"],
-        "metric_promote_thresholds": {
-            "map50_delta": 0.01,
-            "image_level_fp_rate_delta": -0.005,
-        },
         "report_dir": "data/agent_shared/model_eval_reports",
     },
 )
@@ -177,18 +173,15 @@ def compare_versions(state: ModelEvalState) -> ModelEvalState:
         for key in ("map50", "precision", "recall", "f1", "image_level_fp_rate", "rps"):
             deltas[f"{key}_delta"] = _delta(getattr(candidate_metric, key), getattr(base_metric, key))
 
-    thresholds = _POLICY.get("metric_promote_thresholds") or {}
     map_delta = deltas.get("map50_delta", 0.0)
     fp_delta = deltas.get("image_level_fp_rate_delta", 0.0)
-    promote_map_th = float(thresholds.get("map50_delta", 0.01))
-    promote_fp_th = float(thresholds.get("image_level_fp_rate_delta", -0.005))
 
-    candidate_wins = map_delta >= promote_map_th and (fp_delta <= promote_fp_th or fp_delta == 0.0)
+    candidate_wins = map_delta > 0 and fp_delta <= 0
     rationale_bits = []
     if map_delta:
-        rationale_bits.append(f"mAP50 Δ={map_delta:+.3f} (阈值 {promote_map_th:+.3f})")
+        rationale_bits.append(f"mAP50 Δ={map_delta:+.3f}（须严格提升）")
     if fp_delta:
-        rationale_bits.append(f"image-level FP Δ={fp_delta:+.4f} (阈值 {promote_fp_th:+.4f})")
+        rationale_bits.append(f"image-level FP Δ={fp_delta:+.4f}（须不恶化）")
     if not rationale_bits:
         rationale_bits.append("缺少可比指标，无法做定量判断。")
 
