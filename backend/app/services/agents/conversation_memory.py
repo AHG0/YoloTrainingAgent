@@ -38,6 +38,9 @@ THREAD_SUMMARY_LINE_CHARS = 180
 THREAD_SUMMARY_MAX_LINES = 24
 THREAD_SUMMARY_PROMPT_CHARS = 2000
 _PLANNING_METRIC_KEYS = ("map50_95", "map50", "precision", "recall")
+# Runs that are still owned by a worker or training job cannot be detached from
+# their conversation until they reach a terminal/held state.
+ACTIVE_THREAD_RUN_STATUSES = {"planning", "executing", "submitted"}
 
 
 def resolve_thread_id(request: TrainingAgentRequest) -> str:
@@ -147,11 +150,42 @@ def _is_latest_run(thread: TrainingAgentThread, run: TrainingAgentRun) -> bool:
     return (run.created_at or "", run.run_id) >= (previous.created_at or "", previous.run_id)
 
 
-def sync_run_memory(run: TrainingAgentRun) -> TrainingAgentThread:
+def _continuation_run_ids(runs: list[TrainingAgentRun]) -> set[str]:
+    """Runs auto-launched by the campaign controller as a continuation round.
+
+    New runs carry ``request.continued_from_run_id``. Historical runs launched
+    before that marker existed are recognised from the parent's successful
+    ``launch_next_experiment_round`` tool record so reconciliation can repair
+    already persisted threads as well.
+    """
+    ids = {
+        run.run_id
+        for run in runs
+        if getattr(run.request, "continued_from_run_id", None)
+    }
+    for run in runs:
+        for call in run.tool_calls:
+            if call.tool != "launch_next_experiment_round" or call.outcome != "succeeded":
+                continue
+            if isinstance(call.result, dict) and call.result.get("run_id"):
+                ids.add(str(call.result["run_id"]))
+    return ids
+
+
+def sync_run_memory(run: TrainingAgentRun, *, continuation: bool | None = None) -> TrainingAgentThread:
     """Persist the run's user turn, assistant summary and thread metadata."""
     thread_id = resolve_thread_id(run.request)
     now = run.updated_at or now_iso()
+    is_continuation = (
+        bool(getattr(run.request, "continued_from_run_id", None))
+        if continuation is None
+        else continuation
+    )
     thread = training_agent_thread_store.get(thread_id)
+    if thread is not None and thread.deleted_at is not None:
+        # The user deleted this conversation; late updates from its historical
+        # runs must not bring either the thread or its messages back.
+        return thread
     if thread is None:
         thread = TrainingAgentThread(
             thread_id=thread_id,
@@ -176,25 +210,33 @@ def sync_run_memory(run: TrainingAgentRun) -> TrainingAgentThread:
     training_agent_thread_store.upsert(thread)
 
     user_id = f"{run.run_id}_user"
-    user_message = training_agent_message_store.get(user_id)
-    if user_message is None:
-        user_message = TrainingAgentMessage(
-            message_id=user_id,
-            thread_id=thread_id,
-            role="user",
-            content=run.request.objective,
-            run_id=run.run_id,
-            created_at=run.created_at or now,
-        )
-    user_message.content = run.request.objective
-    user_message.metadata = {
-        **user_message.metadata,
-        "task": run.request.task,
-        "mode": run.request.mode,
-        "campaign_id": run.request.campaign_id,
-        "dataset_id": run.request.dataset_id,
-    }
-    training_agent_message_store.upsert(user_message)
+    if is_continuation:
+        # A single user turn may span several campaign rounds. Only the turn's
+        # first run owns the user message; adding one per auto-launched round
+        # made the same prompt look repeated in chat. Remove a duplicate left
+        # behind by pre-marker runs during reconciliation.
+        if training_agent_message_store.get(user_id) is not None:
+            training_agent_message_store.delete(user_id)
+    else:
+        user_message = training_agent_message_store.get(user_id)
+        if user_message is None:
+            user_message = TrainingAgentMessage(
+                message_id=user_id,
+                thread_id=thread_id,
+                role="user",
+                content=run.request.objective,
+                run_id=run.run_id,
+                created_at=run.created_at or now,
+            )
+        user_message.content = run.request.objective
+        user_message.metadata = {
+            **user_message.metadata,
+            "task": run.request.task,
+            "mode": run.request.mode,
+            "campaign_id": run.request.campaign_id,
+            "dataset_id": run.request.dataset_id,
+        }
+        training_agent_message_store.upsert(user_message)
 
     if run.plan is not None or run.status != "planning":
         assistant_id = f"{run.run_id}_assistant"
@@ -237,6 +279,8 @@ def conversation_memory_for_request(
     try:
         thread_id = resolve_thread_id(request)
         thread = training_agent_thread_store.get(thread_id)
+        if thread is not None and thread.deleted_at is not None:
+            return None
         messages = [
             item
             for item in training_agent_message_store.for_thread(thread_id)
@@ -268,14 +312,23 @@ def conversation_memory_for_request(
         return None
 
 
-def _run_needs_sync(thread: TrainingAgentThread | None, run: TrainingAgentRun) -> bool:
+def _run_needs_sync(
+    thread: TrainingAgentThread | None,
+    run: TrainingAgentRun,
+    *,
+    continuation: bool = False,
+) -> bool:
     if thread is None or run.run_id not in thread.run_ids:
         return True
     if thread.last_run_id == run.run_id and thread.last_status != run.status:
         return True
     if thread.last_run_id != run.run_id and _is_latest_run(thread, run):
         return True
-    if training_agent_message_store.get(f"{run.run_id}_user") is None:
+    user_message = training_agent_message_store.get(f"{run.run_id}_user")
+    if continuation:
+        if user_message is not None:
+            return True
+    elif user_message is None:
         return True
     if run.plan is not None or run.status != "planning":
         assistant = training_agent_message_store.get(f"{run.run_id}_assistant")
@@ -307,30 +360,80 @@ def reconcile_threads() -> None:
     except Exception:  # noqa: BLE001 - a read error must not break thread listing
         _LOGGER.warning("failed to list runs while reconciling conversation threads", exc_info=True)
         return
+    continuation_ids = _continuation_run_ids(runs)
     for run in runs:
         try:
             thread = training_agent_thread_store.get(resolve_thread_id(run.request))
-            if _run_needs_sync(thread, run):
-                sync_run_memory(run)
+            if thread is not None and thread.deleted_at is not None:
+                continue
+            continuation = run.run_id in continuation_ids
+            if _run_needs_sync(thread, run, continuation=continuation):
+                sync_run_memory(run, continuation=continuation)
         except Exception:  # noqa: BLE001
             _LOGGER.warning("failed to reconcile conversation thread for run %s", run.run_id, exc_info=True)
 
 
 def list_threads(limit: int = 50) -> list[TrainingAgentThread]:
     reconcile_threads()
-    return training_agent_thread_store.latest(limit)
+    items = [item for item in training_agent_thread_store.list() if item.deleted_at is None]
+    items.sort(key=lambda item: item.updated_at or "", reverse=True)
+    return items[:limit]
 
 
-def get_thread_detail(thread_id: str) -> TrainingAgentThreadDetail | None:
+def delete_thread(thread_id: str) -> TrainingAgentThread | None:
+    """Delete one conversation: hard-delete messages, keep a hidden tombstone.
+
+    Historical runs stay in the run center for audit and experiment linkage, so
+    the tombstone is required to stop lazy reconciliation from rebuilding the
+    thread from those runs. Threads with active runs are rejected.
+    """
     thread = training_agent_thread_store.get(thread_id)
     runs = _runs_for_thread(thread_id)
     if thread is None and not runs:
         return None
+    active = [run for run in runs if run.status in ACTIVE_THREAD_RUN_STATUSES]
+    if active:
+        raise ValueError(
+            "conversation still has active runs: " + ", ".join(run.run_id for run in active)
+        )
+    if thread is None:
+        latest = runs[-1]
+        thread = TrainingAgentThread(
+            thread_id=thread_id,
+            title=_title_for(latest.request.objective),
+            task=latest.request.task,
+            created_at=latest.created_at,
+        )
+    for message in training_agent_message_store.for_thread(thread_id):
+        training_agent_message_store.delete(message.message_id)
+    now = now_iso()
+    thread.deleted_at = now
+    thread.updated_at = now
+    thread.summary = ""
+    thread.run_ids = []
+    thread.run_count = 0
+    thread.message_count = 0
+    thread.summarized_message_count = 0
+    thread.last_run_id = None
+    thread.last_status = None
+    training_agent_thread_store.upsert(thread)
+    return thread
+
+
+def get_thread_detail(thread_id: str) -> TrainingAgentThreadDetail | None:
+    thread = training_agent_thread_store.get(thread_id)
+    if thread is not None and thread.deleted_at is not None:
+        return None
+    runs = _runs_for_thread(thread_id)
+    if thread is None and not runs:
+        return None
+    continuation_ids = _continuation_run_ids(runs)
     for run in runs:
         try:
             current = training_agent_thread_store.get(thread_id)
-            if _run_needs_sync(current, run):
-                sync_run_memory(run)
+            continuation = run.run_id in continuation_ids
+            if _run_needs_sync(current, run, continuation=continuation):
+                sync_run_memory(run, continuation=continuation)
         except Exception:  # noqa: BLE001
             _LOGGER.warning("failed to sync thread %s for run %s", thread_id, run.run_id, exc_info=True)
     thread = training_agent_thread_store.get(thread_id)

@@ -17,6 +17,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 
@@ -123,6 +124,20 @@ function contextFromRun(run: TrainingAgentRun, fallback: ChatConfig): ChatConfig
     useLlmPlanner: request?.use_llm_planner ?? fallback.useLlmPlanner,
     evaluationProtocol: request?.evaluation_protocol === "separated_v2" ? "separated_v2" : "auto",
   };
+}
+
+/** Runs that continue an earlier user turn (campaign rounds 2+). */
+function continuedRunIds(runs: TrainingAgentRun[]): Set<string> {
+  const ids = new Set<string>();
+  for (const run of runs) {
+    if (run.request?.continued_from_run_id) ids.add(run.run_id);
+    for (const call of run.tool_calls ?? []) {
+      if (call.tool !== "launch_next_experiment_round" || call.outcome !== "succeeded") continue;
+      const launched = (call.result as { run_id?: unknown } | null | undefined)?.run_id;
+      if (typeof launched === "string" && launched) ids.add(launched);
+    }
+  }
+  return ids;
 }
 
 function datasetLabel(datasets: DatasetVersion[], id?: string): string {
@@ -243,9 +258,10 @@ function ApprovalGate({
   );
 }
 
-function RunTurn({ run, datasets, onOpenRun, onDecide, deciding, decisionError }: {
+function RunTurn({ run, datasets, continued, onOpenRun, onDecide, deciding, decisionError }: {
   run: TrainingAgentRun;
   datasets: DatasetVersion[];
+  continued: boolean;
   onOpenRun: () => void;
   onDecide: (decision: "approve" | "reject") => void;
   deciding: boolean;
@@ -255,16 +271,23 @@ function RunTurn({ run, datasets, onOpenRun, onDecide, deciding, decisionError }
   const request = run.request;
   return (
     <>
-      <article className="codex-msg codex-msg--user">
-        <div className="codex-msg__meta"><span>你</span><time>{formatTime(run.created_at)}</time></div>
-        <p>{request?.objective || run.run_id}</p>
-        <div className="codex-chips">
-          <span className="codex-chip">{request?.mode === "execute" ? "执行" : "规划"}</span>
-          <span className="codex-chip">{config.task}</span>
-          <span className="codex-chip">{datasetLabel(datasets, config.datasetId)}</span>
-          <span className="codex-chip">≤{config.maxEpochs} 轮 · batch ≤{config.maxBatch}</span>
+      {continued ? (
+        <div className="codex-continuation" role="note">
+          <span className="codex-chip">自动续跑</span>
+          <span>沿用上一轮目标，Campaign 自动继续下一轮</span>
         </div>
-      </article>
+      ) : (
+        <article className="codex-msg codex-msg--user">
+          <div className="codex-msg__meta"><span>你</span><time>{formatTime(run.created_at)}</time></div>
+          <p>{request?.objective || run.run_id}</p>
+          <div className="codex-chips">
+            <span className="codex-chip">{request?.mode === "execute" ? "执行" : "规划"}</span>
+            <span className="codex-chip">{config.task}</span>
+            <span className="codex-chip">{datasetLabel(datasets, config.datasetId)}</span>
+            <span className="codex-chip">≤{config.maxEpochs} 轮 · batch ≤{config.maxBatch}</span>
+          </div>
+        </article>
+      )}
       <article className="codex-msg codex-msg--assistant">
         <div className="codex-msg__meta">
           <span className="codex-agent-mark"><Sparkles size={13} aria-hidden="true" /> GDSAgent</span>
@@ -369,6 +392,8 @@ export function ChatPage({ onNavigate }: { onNavigate: (page: PageKey, options?:
   const [submitting, setSubmitting] = useState(false);
   const [decidingRunId, setDecidingRunId] = useState<string | null>(null);
   const [decisionErrors, setDecisionErrors] = useState<Record<string, string>>({});
+  const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
+  const [threadActionError, setThreadActionError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -390,15 +415,27 @@ export function ChatPage({ onNavigate }: { onNavigate: (page: PageKey, options?:
   const serverThreads = threadsQuery.data ?? [];
   const threads = useMemo(() => {
     const merged = new Map<string, TrainingAgentThread>();
-    for (const item of fallbackThreads(runs)) merged.set(item.thread_id, item);
+    // The thread API already reconciles historical runs; derive shells from runs
+    // only while it is unavailable so deleted conversations cannot reappear here.
+    if (!threadsQuery.isSuccess) {
+      for (const item of fallbackThreads(runs)) merged.set(item.thread_id, item);
+    }
     for (const item of serverThreads) merged.set(item.thread_id, item);
     return [...merged.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-  }, [runs, serverThreads]);
+  }, [runs, serverThreads, threadsQuery.isSuccess]);
   const activeThread = threads.find((item) => item.thread_id === activeThreadId)
     ?? threadDetailQuery.data?.thread
     ?? null;
+  const threadListed = Boolean(activeThreadId) && threads.some((item) => item.thread_id === activeThreadId);
+  // A deleted thread keeps its historical runs in the run center, so its URL
+  // must be rejected instead of rebuilding the transcript from those runs.
+  const threadGone = Boolean(activeThreadId)
+    && threadsQuery.isSuccess
+    && !live
+    && threadDetailQuery.isError
+    && !threadListed;
   const activeThreadRuns = useMemo(() => {
-    if (!activeThreadId) return [];
+    if (!activeThreadId || threadGone) return [];
     const byId = new Map<string, TrainingAgentRun>();
     for (const run of threadDetailQuery.data?.runs ?? []) byId.set(run.run_id, run);
     for (const run of runs) {
@@ -407,13 +444,15 @@ export function ChatPage({ onNavigate }: { onNavigate: (page: PageKey, options?:
       if (!existing || run.updated_at >= existing.updated_at) byId.set(run.run_id, run);
     }
     return [...byId.values()].sort((a, b) => a.created_at.localeCompare(b.created_at));
-  }, [runs, activeThreadId, threadDetailQuery.data]);
+  }, [runs, activeThreadId, threadDetailQuery.data, threadGone]);
+  const continuedIds = useMemo(() => continuedRunIds(activeThreadRuns), [activeThreadRuns]);
   const filteredThreads = useMemo(() => {
     const query = search.trim().toLowerCase();
     return query ? threads.filter((item) => item.title.toLowerCase().includes(query) || item.thread_id.toLowerCase().includes(query)) : threads;
   }, [threads, search]);
 
   const selectThread = (threadId: string | null, options?: { replace?: boolean }) => {
+    setThreadActionError(null);
     const next = new URLSearchParams(searchParams);
     if (threadId) next.set("thread", threadId);
     else next.delete("thread");
@@ -468,13 +507,7 @@ export function ChatPage({ onNavigate }: { onNavigate: (page: PageKey, options?:
     }
   }, [activeThreadId, searchParams, setSearchParams, threads, threadsQuery.isSuccess]);
 
-  const missingActiveThread = Boolean(activeThreadId)
-    && !activeThread
-    && !live
-    && !activeThreadRuns.length
-    && threadDetailQuery.isError
-    && threadsQuery.isSuccess
-    && !threads.some((item) => item.thread_id === activeThreadId);
+  const missingActiveThread = threadGone && !activeThread;
   useEffect(() => {
     if (!missingActiveThread) return;
     try {
@@ -592,6 +625,29 @@ export function ChatPage({ onNavigate }: { onNavigate: (page: PageKey, options?:
     window.requestAnimationFrame(() => inputRef.current?.focus());
   };
 
+  const removeThread = async (thread: TrainingAgentThread) => {
+    if (deletingThreadId) return;
+    const confirmed = window.confirm(
+      `删除对话「${thread.title}」？\n将清除该会话的消息记忆；历史运行记录仍保留在运行中心。`,
+    );
+    if (!confirmed) return;
+    setDeletingThreadId(thread.thread_id);
+    setThreadActionError(null);
+    try {
+      await trainingAgentApi.deleteThread(thread.thread_id);
+      queryClient.setQueryData<TrainingAgentThread[]>(["chat", "threads"], (current) =>
+        (current ?? []).filter((item) => item.thread_id !== thread.thread_id),
+      );
+      queryClient.removeQueries({ queryKey: ["chat", "thread", thread.thread_id] });
+      if (thread.thread_id === activeThreadId) startNewThread();
+      await Promise.all([threadsQuery.refetch(), runsQuery.refetch()]);
+    } catch (error) {
+      setThreadActionError(error instanceof Error ? error.message : "删除对话失败");
+    } finally {
+      setDeletingThreadId(null);
+    }
+  };
+
   const suggestions = [
     "只规划：用现有数据集跑一次 2 轮漏水检测训练方案",
     "执行：训练 2 轮，batch 8，输出开发集评估与复盘",
@@ -616,28 +672,46 @@ export function ChatPage({ onNavigate }: { onNavigate: (page: PageKey, options?:
             {search && <button type="button" onClick={() => setSearch("")} aria-label="清除搜索"><X size={13} /></button>}
           </label>
         </div>
+        {threadActionError && <p className="codex-rail__error" role="alert">{threadActionError}</p>}
         <div className="codex-rail__list">
           {filteredThreads.map((thread) => {
             const threadStatus = (thread.last_status ?? "planned") as TrainingAgentRun["status"];
+            const active = thread.thread_id === activeThreadId;
             return (
-              <button
-                type="button"
-                key={thread.thread_id}
-                className={`codex-thread${thread.thread_id === activeThreadId ? " active" : ""}`}
-                aria-current={thread.thread_id === activeThreadId ? "true" : undefined}
-                onClick={() => {
-                  abortRef.current?.abort();
-                  setLive(null);
-                  setLiveRunId(null);
-                  selectThread(thread.thread_id);
-                }}
-              >
-                <span className="codex-thread__title">{thread.title}</span>
-                <span className="codex-thread__meta">
-                  <span className={`codex-dot codex-dot--${statusTone(threadStatus)}`} aria-hidden="true" />
-                  {STATUS_LABEL[threadStatus] ?? threadStatus} · {formatTime(thread.updated_at)} · {thread.run_count} 轮
-                </span>
-              </button>
+              <div key={thread.thread_id} className={`codex-thread-row${active ? " active" : ""}`}>
+                <button
+                  type="button"
+                  className={`codex-thread${active ? " active" : ""}`}
+                  aria-current={active ? "true" : undefined}
+                  onClick={() => {
+                    abortRef.current?.abort();
+                    setLive(null);
+                    setLiveRunId(null);
+                    selectThread(thread.thread_id);
+                  }}
+                >
+                  <span className="codex-thread__title">{thread.title}</span>
+                  <span className="codex-thread__meta">
+                    <span className={`codex-dot codex-dot--${statusTone(threadStatus)}`} aria-hidden="true" />
+                    {STATUS_LABEL[threadStatus] ?? threadStatus} · {formatTime(thread.updated_at)} · {thread.run_count} 轮
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="codex-thread__delete"
+                  aria-label={`删除对话：${thread.title}`}
+                  title="删除对话"
+                  disabled={deletingThreadId === thread.thread_id}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void removeThread(thread);
+                  }}
+                >
+                  {deletingThreadId === thread.thread_id
+                    ? <Loader2 size={13} className="codex-spin" aria-hidden="true" />
+                    : <Trash2 size={13} aria-hidden="true" />}
+                </button>
+              </div>
             );
           })}
           {!filteredThreads.length && <p className="codex-rail__empty">暂无历史会话</p>}
@@ -673,6 +747,7 @@ export function ChatPage({ onNavigate }: { onNavigate: (page: PageKey, options?:
                   key={run.run_id}
                   run={run}
                   datasets={datasets}
+                  continued={continuedIds.has(run.run_id)}
                   onOpenRun={() => onNavigate("agent-run", { runId: run.run_id })}
                   onDecide={(decision) => void decideRun(run.run_id, decision)}
                   deciding={decidingRunId === run.run_id}

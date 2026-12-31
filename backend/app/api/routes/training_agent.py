@@ -354,6 +354,19 @@ def get_training_agent_thread(thread_id: str) -> TrainingAgentThreadDetail:
     return detail
 
 
+@router.delete("/threads/{thread_id}", status_code=204)
+def delete_training_agent_thread(thread_id: str) -> None:
+    try:
+        deleted = conversation_memory.delete_thread(thread_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="该会话仍有进行中的 Agent 运行，请等待完成或取消后再删除",
+        ) from exc
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"training agent thread not found: {thread_id}")
+
+
 @router.get("/experiments", response_model=list[ExperimentRecord])
 def list_experiments(
     task: str | None = None,

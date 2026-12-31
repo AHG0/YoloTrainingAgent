@@ -27,6 +27,8 @@ export const trainingAgentApi = {
   threads: (limit = 50) => request<TrainingAgentThread[]>(`/api/training-agent/threads?limit=${limit}`),
   thread: (threadId: string) =>
     request<TrainingAgentThreadDetail>(`/api/training-agent/threads/${encodeURIComponent(threadId)}`),
+  deleteThread: (threadId: string) =>
+    request<void>(`/api/training-agent/threads/${encodeURIComponent(threadId)}`, { method: "DELETE" }),
   experiments: (limit = 50) => request<TrainingExperiment[]>(`/api/training-agent/experiments?limit=${limit}`),
   benchmarks: (limit = 50) => request<TrainingBenchmark[]>(`/api/training-agent/benchmarks?limit=${limit}`),
   createBenchmark: (payload: {

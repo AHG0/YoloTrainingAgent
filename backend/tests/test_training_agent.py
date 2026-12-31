@@ -1531,6 +1531,9 @@ def test_campaign_uses_holdout_metrics_and_launches_next_round_idempotently(monk
     assert experiment.evidence["next_run_id"] == child.run_id
     assert len(launches) == 1
     assert launches[0].constraints.max_epochs == 20
+    # Rounds launched by the campaign controller continue the original turn
+    # instead of reading as a new user message in conversation memory.
+    assert launches[0].continued_from_run_id == run.run_id
 
 
 def test_campaign_stops_at_round_budget_without_launching(monkeypatch, tmp_path):

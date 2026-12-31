@@ -56,6 +56,11 @@ class TrainingAgentRequest(BaseModel):
     baseline_experiment_id: str | None = None
     benchmark_id: str | None = None
     benchmark_trial_id: str | None = None
+    # Set by the campaign controller when it auto-launches the next round of an
+    # already submitted turn. Such a run is a continuation, not a new user
+    # message, so conversation memory and the chat transcript must not repeat
+    # the original objective for it.
+    continued_from_run_id: str | None = Field(default=None, min_length=1, max_length=100)
     history_cutoff_at: str | None = None
     planner_strategy: Literal["agent", "fixed", "optuna_tpe"] = "agent"
     candidate_hyper_params: TrainingHyperParams | None = None
@@ -148,6 +153,9 @@ class TrainingAgentThread(BaseModel):
     message_count: int = 0
     summary: str = ""
     summarized_message_count: int = 0
+    # Soft-delete tombstone: the thread stays hidden and lazy reconciliation
+    # must not recreate it from historical runs that remain in the run center.
+    deleted_at: str | None = None
 
 
 class TrainingAgentMessage(BaseModel):

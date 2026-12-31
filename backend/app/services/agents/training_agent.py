@@ -3600,6 +3600,10 @@ def advance_training_campaign(
         used_epochs = sum(item.hyper_params.epochs for item in history)
         remaining_epochs = experiment.budget.max_total_epochs - used_epochs
         next_request = run.request.model_copy(deep=True)
+        # The next round belongs to the same user turn. Marking it keeps
+        # conversation memory from adding the original objective as a fresh
+        # user message (which made one prompt look repeated in chat).
+        next_request.continued_from_run_id = run.request.continued_from_run_id or run.run_id
         next_request.baseline_experiment_id = (
             experiment.experiment_id if experiment.decision == "keep"
             else experiment.baseline_experiment_id

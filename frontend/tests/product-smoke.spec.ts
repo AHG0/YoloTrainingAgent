@@ -430,6 +430,67 @@ test("chat page restores persisted thread memory from the thread API", async ({ 
   }
 });
 
+test("auto-launched campaign rounds do not repeat the user's prompt in chat", async ({ page }) => {
+  const now = new Date().toISOString();
+  const objective = "第二轮：沿用上一轮的数据集和权重，再规划 2 轮";
+  const baseRequest = {
+    task: "water_leak", campaign_id: "campaign_legacy_continue", thread_id: "thread_legacy_continue",
+    objective, mode: "plan", use_llm_planner: true,
+    constraints: { max_epochs: 2, max_batch: 8, device: "auto", seed: 0 },
+  };
+  const plan = {
+    task: "water_leak", objective, planner: "agent", planner_rationale: "沿用上一轮参数",
+    dataset: { dataset_id: "ds_chat_train", score: 1, reasons: [], rejected_candidates: [] },
+    hyper_params: { base_weights: "yolov8n.pt", epochs: 2, batch: 8 }, safeguards: [],
+  };
+  // Historical data shape: the child run has no marker, only the parent's
+  // launch_next_experiment_round tool record identifies it as a continuation.
+  const parent = {
+    run_id: "train_agent_continue_parent", status: "completed", request: baseRequest, plan,
+    tool_calls: [{
+      tool: "launch_next_experiment_round", arguments: {}, outcome: "succeeded", summary: "launched child",
+      result: { run_id: "train_agent_continue_child" },
+    }],
+    created_at: "2026-12-31T10:00:00+08:00", updated_at: "2026-12-31T10:04:00+08:00",
+  };
+  const child = {
+    run_id: "train_agent_continue_child", status: "planned", request: baseRequest, plan,
+    tool_calls: [], created_at: "2026-12-31T10:05:00+08:00", updated_at: "2026-12-31T10:06:00+08:00",
+  };
+  const thread = {
+    thread_id: "thread_legacy_continue", title: objective, task: "water_leak",
+    created_at: parent.created_at, updated_at: child.updated_at,
+    last_run_id: child.run_id, last_status: "planned",
+    run_ids: [parent.run_id, child.run_id], run_count: 2, message_count: 3,
+    summary: "", summarized_message_count: 0,
+  };
+  await page.route("**/api/datasets", (route) => route.fulfill({ json: [
+    { dataset_id: "ds_chat_train", task: "water_leak", purpose: "training", evaluation_role: "none", sample_count: 120, blind: false, is_holdout_locked: false },
+  ] }));
+  await page.route("**/api/training-agent/decision-space", (route) => route.fulfill({ json: {
+    version: "1", parameters: { epochs: { minimum: 1, maximum: 20 }, batch: { minimum: 1, maximum: 16 } }, safeguards: [],
+  } }));
+  await page.route("**/api/training-agent/runs?limit=100", (route) => route.fulfill({ json: [parent, child] }));
+  await page.route("**/api/training-agent/threads?limit=100", (route) => route.fulfill({ json: [thread] }));
+  await page.route("**/api/training-agent/threads/*", (route) => route.fulfill({ json: {
+    thread,
+    messages: [
+      { message_id: `${parent.run_id}_user`, thread_id: thread.thread_id, role: "user", content: objective, run_id: parent.run_id, created_at: parent.created_at },
+      { message_id: `${parent.run_id}_assistant`, thread_id: thread.thread_id, role: "assistant", content: "已提交训练", run_id: parent.run_id, created_at: parent.updated_at },
+      { message_id: `${child.run_id}_assistant`, thread_id: thread.thread_id, role: "assistant", content: "已出方案", run_id: child.run_id, created_at: child.updated_at },
+    ],
+    runs: [parent, child],
+  } }));
+
+  await page.goto("/#/chat?thread=thread_legacy_continue");
+  await expect(page.locator(".codex-header__title strong")).toHaveText(objective);
+  await expect(page.locator(".codex-msg--user")).toHaveCount(1);
+  await expect(page.locator(".codex-msg--user p")).toHaveText(objective);
+  await expect(page.locator(".codex-continuation")).toHaveCount(1);
+  await expect(page.locator(".codex-continuation")).toContainText("自动续跑");
+  await expect(page.locator(".codex-msg--assistant")).toHaveCount(2);
+});
+
 test("run detail keeps polling while the approved execute phase is running", async ({ page }) => {
   const now = new Date().toISOString();
   const executingRun = {
@@ -545,4 +606,106 @@ test("chat conversation stays bound to the window URL across reload and navigati
   await expect.poll(() => page.url()).not.toContain("thread=");
   await page.reload();
   await expect(page.getByRole("heading", { name: "今天想让 Agent 做什么？" })).toBeVisible();
+});
+
+test("chat conversation delete button removes the thread and returns to a fresh chat", async ({ page }) => {
+  const now = new Date().toISOString();
+  const makeRun = (runId: string, threadId: string, objective: string) => ({
+    run_id: runId,
+    status: "planned",
+    request: {
+      task: "water_leak", campaign_id: `campaign_${runId}`, thread_id: threadId,
+      objective, mode: "plan", use_llm_planner: false,
+      constraints: { max_epochs: 2, max_batch: 8, device: "auto", seed: 0 },
+    },
+    plan: {
+      task: "water_leak", objective, planner: "agent", planner_rationale: "删除测试方案",
+      dataset: { dataset_id: "ds_chat_train", score: 1, reasons: [], rejected_candidates: [] },
+      hyper_params: { base_weights: "yolov8n.pt", epochs: 2, batch: 8 }, safeguards: [],
+    },
+    tool_calls: [],
+    created_at: now, updated_at: now,
+  });
+  // Runs intentionally stay after deletion: historical runs must not resurrect the thread in the UI.
+  const runs = [
+    makeRun("train_agent_del_keep", "thread_del_keep", "保留的对话"),
+    makeRun("train_agent_del_remove", "thread_del_remove", "待删除的对话"),
+  ];
+  const deletedThreadIds: string[] = [];
+  const threadShell = (run: (typeof runs)[number]) => ({
+    thread_id: run.request.thread_id,
+    title: run.request.objective,
+    task: "water_leak",
+    created_at: now,
+    updated_at: now,
+    last_run_id: run.run_id,
+    last_status: run.status,
+    run_ids: [run.run_id],
+    run_count: 1,
+    message_count: 2,
+    summary: "",
+    summarized_message_count: 0,
+  });
+  const detailFor = (threadId: string) => {
+    const threadRuns = runs.filter((run) => run.request.thread_id === threadId);
+    return {
+      thread: threadRuns[0] ? threadShell(threadRuns[0]) : null,
+      messages: [],
+      runs: threadRuns,
+    };
+  };
+  await page.route("**/api/datasets", (route) => route.fulfill({ json: [
+    { dataset_id: "ds_chat_train", task: "water_leak", purpose: "training", evaluation_role: "none", sample_count: 120, blind: false, is_holdout_locked: false },
+  ] }));
+  await page.route("**/api/training-agent/decision-space", (route) => route.fulfill({ json: {
+    version: "1", parameters: { epochs: { minimum: 1, maximum: 20 }, batch: { minimum: 1, maximum: 16 } }, safeguards: [],
+  } }));
+  await page.route("**/api/training-agent/runs?limit=100", (route) => route.fulfill({ json: runs }));
+  await page.route("**/api/training-agent/threads?limit=100", (route) => route.fulfill({
+    json: runs.filter((run) => !deletedThreadIds.includes(run.request.thread_id)).map(threadShell),
+  }));
+  await page.route("**/api/training-agent/threads/*", (route) => {
+    const threadId = decodeURIComponent(new URL(route.request().url()).pathname.split("/").pop() ?? "");
+    if (route.request().method() === "DELETE") {
+      deletedThreadIds.push(threadId);
+      return route.fulfill({ status: 204, body: "" });
+    }
+    if (deletedThreadIds.includes(threadId)) {
+      return route.fulfill({ status: 404, json: { detail: "training agent thread not found" } });
+    }
+    return route.fulfill({ json: detailFor(threadId) });
+  });
+
+  const dialogs: string[] = [];
+  page.on("dialog", async (dialog) => {
+    dialogs.push(dialog.message());
+    await dialog.accept();
+  });
+
+  await page.goto("/#/chat?thread=thread_del_keep");
+  await expect(page.locator(".codex-header__title strong")).toHaveText("保留的对话");
+  await expect(page.locator(".codex-thread-row")).toHaveCount(2);
+
+  // Deleting a non-active conversation keeps the current thread open.
+  const removeRow = page.locator(".codex-thread-row", { hasText: "待删除的对话" });
+  await removeRow.getByRole("button", { name: "删除对话：待删除的对话" }).click();
+  await expect.poll(() => deletedThreadIds).toEqual(["thread_del_remove"]);
+  await expect(page.locator(".codex-thread-row", { hasText: "待删除的对话" })).toHaveCount(0);
+  await expect(page.locator(".codex-header__title strong")).toHaveText("保留的对话");
+  await expect(page).toHaveURL(/#\/chat\?thread=thread_del_keep$/);
+
+  // Deleting the active conversation returns to a fresh chat and clears ?thread=.
+  const keepRow = page.locator(".codex-thread-row", { hasText: "保留的对话" });
+  await keepRow.getByRole("button", { name: "删除对话：保留的对话" }).click();
+  await expect.poll(() => deletedThreadIds).toEqual(["thread_del_remove", "thread_del_keep"]);
+  await expect(page.getByRole("heading", { name: "今天想让 Agent 做什么？" })).toBeVisible();
+  await expect.poll(() => page.url()).not.toContain("thread=");
+  await expect(page.locator(".codex-thread-row")).toHaveCount(0);
+  expect(dialogs).toHaveLength(2);
+  expect(dialogs[0]).toContain("待删除的对话");
+
+  // Reopening a deleted thread URL must not rebuild the transcript from historical runs.
+  await page.goto("/#/chat?thread=thread_del_remove");
+  await expect(page.getByRole("heading", { name: "今天想让 Agent 做什么？" })).toBeVisible();
+  await expect.poll(() => page.url()).not.toContain("thread=");
 });

@@ -11,6 +11,7 @@ from backend.app.models.dataset import DatasetSplit, DatasetVersion
 from backend.app.models.training import TrainingHyperParams
 from backend.app.models.training_agent import (
     DatasetDecision,
+    ToolCallRecord,
     TrainingAgentApproval,
     TrainingAgentRequest,
     TrainingAgentRun,
@@ -86,6 +87,7 @@ def _run(
     plan: TrainingPlan | None = None,
     approval: TrainingAgentApproval | None = None,
     analysis: TrainingResultAnalysis | None = None,
+    continued_from_run_id: str | None = None,
 ) -> TrainingAgentRun:
     request = TrainingAgentRequest(
         task="water_leak",
@@ -94,6 +96,7 @@ def _run(
         objective=objective,
         mode=mode,
         use_llm_planner=False,
+        continued_from_run_id=continued_from_run_id,
     )
     return TrainingAgentRun(
         run_id=run_id,
@@ -380,3 +383,147 @@ def test_thread_pointer_tracks_latest_run_when_older_run_writes_late(monkeypatch
     assert detail is not None
     assert detail.thread.last_run_id == "train_agent_ptr_new"
     assert detail.thread.last_status == "planned"
+
+
+def test_delete_thread_clears_memory_and_blocks_reconciliation(monkeypatch):
+    runs = _MemoryRunStore()
+    monkeypatch.setattr(conversation_memory, "training_agent_run_store", runs)
+    run = _run("train_agent_del_mem", "thread_delete_mem", "删除这段对话")
+    runs.upsert(run)
+    conversation_memory.sync_run_memory(run)
+    assert conversation_memory.get_thread_detail("thread_delete_mem") is not None
+
+    deleted = conversation_memory.delete_thread("thread_delete_mem")
+    assert deleted is not None
+    assert deleted.deleted_at is not None
+    assert conversation_memory.training_agent_message_store.for_thread("thread_delete_mem") == []
+    assert [item.thread_id for item in conversation_memory.list_threads()] == []
+    assert conversation_memory.get_thread_detail("thread_delete_mem") is None
+    assert conversation_memory.conversation_memory_for_request(run.request) is None
+
+    # Historical runs remain for the run center, but neither reconciliation nor
+    # a late memory write may revive the deleted thread.
+    conversation_memory.reconcile_threads()
+    conversation_memory.sync_run_memory(run)
+    assert runs.get("train_agent_del_mem") is not None
+    assert conversation_memory.get_thread_detail("thread_delete_mem") is None
+    assert conversation_memory.training_agent_message_store.for_thread("thread_delete_mem") == []
+
+
+def test_delete_thread_rejects_active_runs(monkeypatch):
+    runs = _MemoryRunStore()
+    monkeypatch.setattr(conversation_memory, "training_agent_run_store", runs)
+    run = _run(
+        "train_agent_active_del",
+        "thread_active_del",
+        "正在执行的对话",
+        status="executing",
+        mode="execute",
+    )
+    runs.upsert(run)
+    conversation_memory.sync_run_memory(run)
+
+    with pytest.raises(ValueError, match="active runs"):
+        conversation_memory.delete_thread("thread_active_del")
+    assert conversation_memory.get_thread_detail("thread_active_del") is not None
+    assert len(conversation_memory.training_agent_message_store.for_thread("thread_active_del")) == 2
+
+
+def test_thread_delete_api_removes_or_rejects(monkeypatch):
+    runs = _MemoryRunStore()
+    monkeypatch.setattr(conversation_memory, "training_agent_run_store", runs)
+    planned = _run("train_agent_api_del", "thread_api_del", "待删除的规划对话")
+    runs.upsert(planned)
+    conversation_memory.sync_run_memory(planned)
+    active = _run(
+        "train_agent_api_busy",
+        "thread_api_busy",
+        "正在执行的对话",
+        status="executing",
+        mode="execute",
+    )
+    runs.upsert(active)
+    conversation_memory.sync_run_memory(active)
+
+    client = TestClient(app)
+    deleted = client.delete("/api/training-agent/threads/thread_api_del")
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+    assert client.get("/api/training-agent/threads/thread_api_del").status_code == 404
+    listing = client.get("/api/training-agent/threads?limit=10")
+    assert all(item["thread_id"] != "thread_api_del" for item in listing.json())
+
+    conflict = client.delete("/api/training-agent/threads/thread_api_busy")
+    assert conflict.status_code == 409
+    assert "进行中" in conflict.json()["detail"]
+    assert client.get("/api/training-agent/threads/thread_api_busy").status_code == 200
+
+    missing = client.delete("/api/training-agent/threads/thread_missing_del")
+    assert missing.status_code == 404
+
+
+def test_campaign_continuation_run_does_not_repeat_user_message(monkeypatch):
+    runs = _MemoryRunStore()
+    monkeypatch.setattr(conversation_memory, "training_agent_run_store", runs)
+    objective = "第二轮：沿用上一轮的数据集和权重，再规划 2 轮"
+    first = _run("train_agent_turn_first", "thread_continue_mem", objective, status="completed")
+    first.created_at = "2026-12-31T10:00:00+08:00"
+    first.updated_at = "2026-12-31T10:04:00+08:00"
+    child = _run(
+        "train_agent_turn_auto", "thread_continue_mem", objective,
+        status="planned", continued_from_run_id=first.run_id,
+    )
+    child.created_at = "2026-12-31T10:05:00+08:00"
+    child.updated_at = "2026-12-31T10:06:00+08:00"
+    runs.upsert(first)
+    runs.upsert(child)
+
+    conversation_memory.sync_run_memory(first)
+    conversation_memory.sync_run_memory(child)
+
+    detail = conversation_memory.get_thread_detail("thread_continue_mem")
+    assert detail is not None
+    assert [message.role for message in detail.messages] == ["user", "assistant", "assistant"]
+    assert detail.messages[0].run_id == first.run_id
+    assert detail.messages[0].content == objective
+    assert detail.thread.run_count == 2
+    assert detail.thread.message_count == 3
+    assert conversation_memory.training_agent_message_store.get("train_agent_turn_auto_user") is None
+    # The planner still sees the continuation's assistant summary as context.
+    memory = conversation_memory.conversation_memory_for_request(child.request, exclude_run_id=child.run_id)
+    assert memory is not None
+    assert [item["role"] for item in memory["messages"]] == ["user", "assistant"]
+
+
+def test_reconciliation_removes_duplicate_user_message_from_legacy_continuation(monkeypatch):
+    runs = _MemoryRunStore()
+    monkeypatch.setattr(conversation_memory, "training_agent_run_store", runs)
+    objective = "第二轮：沿用上一轮的数据集和权重，再规划 2 轮"
+    parent = _run("train_agent_legacy_parent", "thread_legacy_continue", objective, status="completed")
+    parent.created_at = "2026-12-31T10:00:00+08:00"
+    parent.updated_at = "2026-12-31T10:04:00+08:00"
+    parent.tool_calls.append(ToolCallRecord(
+        tool="launch_next_experiment_round",
+        outcome="succeeded",
+        result={"run_id": "train_agent_legacy_child"},
+    ))
+    child = _run("train_agent_legacy_child", "thread_legacy_continue", objective, status="completed")
+    child.created_at = "2026-12-31T10:05:00+08:00"
+    child.updated_at = "2026-12-31T10:09:00+08:00"
+    runs.upsert(parent)
+    runs.upsert(child)
+
+    # Simulate a pre-fix transcript where every auto-launched round also wrote
+    # a user message with the same objective.
+    conversation_memory.sync_run_memory(parent)
+    conversation_memory.sync_run_memory(child)
+    assert conversation_memory.training_agent_message_store.get("train_agent_legacy_child_user") is not None
+
+    detail = conversation_memory.get_thread_detail("thread_legacy_continue")
+    assert detail is not None
+    assert [message.role for message in detail.messages] == ["user", "assistant", "assistant"]
+    assert [message.run_id for message in detail.messages].count(parent.run_id) == 2
+    assert all(message.run_id != child.run_id or message.role == "assistant" for message in detail.messages)
+    assert conversation_memory.training_agent_message_store.get("train_agent_legacy_child_user") is None
+    assert detail.thread.message_count == 3
+    assert detail.thread.run_count == 2

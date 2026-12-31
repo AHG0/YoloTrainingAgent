@@ -20,6 +20,8 @@ export type TrainingAgentRequest = {
   evaluation_protocol?: "auto" | "legacy_locked_holdout" | "separated_v2";
   planner_strategy?: "agent" | "fixed" | "optuna_tpe";
   baseline_experiment_id?: string;
+  /** Set on runs auto-launched by the campaign controller as a next round. */
+  continued_from_run_id?: string | null;
   experiment_budget?: {
     max_rounds: number;
     max_total_epochs: number;
